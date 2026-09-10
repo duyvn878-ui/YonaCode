@@ -62,6 +62,8 @@ type MinerEngine struct {
 	wsActive            bool
 	lastWorkBytes       []byte
 	lastWorkMu          sync.RWMutex
+	workCond            *sync.Cond
+	lastLedgerSync      time.Time
 	wsStopChan          chan struct{}
 	sessionBlocks       map[uint64]bool
 }
@@ -141,6 +143,7 @@ func NewMinerEngine() *MinerEngine {
 		cpuIntensity:       100,
 		cpuThreads:         runtime.NumCPU(),
 	}
+	engine.workCond = sync.NewCond(&engine.lastWorkMu)
 	engine.LoadConfig()
 	engine.cpuIntensity = 100
 	engine.cpuThreads = runtime.NumCPU()
@@ -282,9 +285,9 @@ func (m *MinerEngine) Start(nodeAddr, wallet, device string, threads int) error 
 	m.sessionBlocks = make(map[uint64]bool)
 	m.mu.Unlock()
 
-	m.addLog(fmt.Sprintf("🚀 Kích hoạt động cơ đào GPU CUDA | Ví nhận thưởng: %s", wallet), "info")
+	m.addLog(fmt.Sprintf("[MINER] [INFO] Khoi dong dong co dao GPU CUDA | Vi: %s", wallet), "info")
 
-	// Khởi tạo WebSocket Tunnel để đẩy block template từ VPS về
+	// Khoi tao WebSocket Tunnel de day block template tu VPS ve
 	m.startWebSocketTunnel()
 
 	// Launch setup check and process asynchronously to prevent blocking status polls
@@ -298,21 +301,21 @@ func (m *MinerEngine) launchMinerAsync(nodeAddr, wallet, device string, threads 
 
 	setupPath := m.findSetupBinary()
 	if setupPath != "" {
-		m.addLog(fmt.Sprintf("🔍 Thực thi công cụ kiểm tra môi trường GPU tự động: %s", setupPath), "info")
+		m.addLog(fmt.Sprintf("[SETUP] [INFO] Kiem tra moi truong GPU: %s", setupPath), "info")
 		setupCmd := exec.Command(setupPath)
 		setupCmd.Stdin = strings.NewReader("\n")
 		out, err := setupCmd.CombinedOutput()
 		if err != nil {
-			m.addLog(fmt.Sprintf("⚠️ Kiểm tra môi trường GPU hoàn tất (%v)", err), "info")
+			m.addLog(fmt.Sprintf("[SETUP] [WARN] Kiem tra moi truong GPU hoan tat voi canh bao: %v", err), "info")
 		} else {
-			m.addLog("✅ Tự động kiểm tra phần cứng & Driver GPU CUDA thành công 100%", "success")
+			m.addLog("[SETUP] [SUCCESS] Kiem tra phan cung va Driver GPU CUDA thanh cong", "success")
 		}
 		if len(out) > 0 {
 			lines := strings.Split(string(out), "\n")
 			for _, l := range lines {
 				lStr := strings.TrimSpace(l)
 				if lStr != "" {
-					m.addLog(fmt.Sprintf("[SETUP] %s", lStr), "info")
+					m.addLog(fmt.Sprintf("[SETUP] [INFO] %s", lStr), "info")
 				}
 			}
 		}
@@ -327,7 +330,7 @@ func (m *MinerEngine) launchMinerAsync(nodeAddr, wallet, device string, threads 
 
 	binaryPath := m.findMinerBinary()
 	if binaryPath != "" {
-		m.addLog(fmt.Sprintf("📂 Tìm thấy tệp thực thi GPU Miner: %s", binaryPath), "info")
+		m.addLog(fmt.Sprintf("[MINER] [INFO] Tim thay tep thuc thi GPU Miner: %s", binaryPath), "info")
 		
 		targetIP := "127.0.0.1"
 		targetPort := "28888"
@@ -342,17 +345,17 @@ func (m *MinerEngine) launchMinerAsync(nodeAddr, wallet, device string, threads 
 			m.cmd = cmd
 			m.mu.Unlock()
 
-			m.addLog(fmt.Sprintf("⚡ Đã khởi chạy GPU CUDA Miner (PID: %d)", cmd.Process.Pid), "success")
+			m.addLog(fmt.Sprintf("[MINER] [SUCCESS] Da khoi chay GPU CUDA Miner (PID: %d)", cmd.Process.Pid), "success")
 
 			go m.readMinerOutput(stdout)
 			if stderr != nil {
 				go m.readMinerOutput(stderr)
 			}
 		} else {
-			m.addLog(fmt.Sprintf("⚠️ Lỗi khi khởi chạy %s: %v", binaryPath, err), "warn")
+			m.addLog(fmt.Sprintf("[MINER] [WARN] Loi khi khoi chay %s: %v", binaryPath, err), "warn")
 		}
 	} else {
-		m.addLog("⚠️ Không tìm thấy yona_gpu_miner trên ổ đĩa. Lắng nghe HTTP Proxy", "warn")
+		m.addLog("[MINER] [WARN] Khong tim thay yona_gpu_miner tren o dia. Lang nghe HTTP Proxy", "warn")
 	}
 }
 
@@ -389,7 +392,7 @@ func (m *MinerEngine) Stop() {
 
 	m.mu.Unlock()
 
-	m.addLog("🛑 Đã dừng động cơ đào GPU CUDA", "warn")
+	m.addLog("[MINER] [WARN] Da dung dong co dao GPU CUDA", "warn")
 
 	go func() {
 		if cmdToKill != nil && cmdToKill.Process != nil {
@@ -452,6 +455,7 @@ func (m *MinerEngine) RecordMinedBlock(height uint64, reward float64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.blocksFound++
+	m.lastLedgerSync = time.Time{} // Dat lai moc thoi gian de trigger doi soat so du ngay lap tuc
 	if m.sessionBlocks == nil {
 		m.sessionBlocks = make(map[uint64]bool)
 	}
@@ -549,7 +553,8 @@ func CalculateBlockReward(height uint64) float64 {
 
 func (m *MinerEngine) pollNodeStatsLoop() {
 	m.fetchRealNodeStatus()
-	ticker := time.NewTicker(500 * time.Millisecond)
+	// Giam tan suat ticker tu 500ms xuong 2 giay de giam 75% luu luong HTTP khong can thiet
+	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 
 	for range ticker.C {
@@ -685,15 +690,19 @@ func (m *MinerEngine) fetchRealNodeStatus() {
 		m.mu.Unlock()
 
 		if prevHeight == 0 && currentH > 0 {
-			m.addLog(fmt.Sprintf("🟢 Kết nối VPS Node (%s) thành công! Khối mạng: #%d", activeURL, currentH), "success")
+			m.addLog(fmt.Sprintf("[NODE] [SUCCESS] Ket noi VPS Node (%s) thanh cong. Khieu cao mang: #%d", activeURL, currentH), "success")
 		}
 
-		// Query REAL Wallet balance and block history if wallet specified
+		// Query REAL Wallet balance and block history if wallet specified (Doi soat moi 10 giay de giam tai)
 		m.mu.Lock()
 		wallet := m.wallet
+		timeSinceLedger := time.Since(m.lastLedgerSync)
 		m.mu.Unlock()
 
-		if wallet != "" {
+		if wallet != "" && timeSinceLedger >= 10*time.Second {
+			m.mu.Lock()
+			m.lastLedgerSync = time.Now()
+			m.mu.Unlock()
 			// 1. Fetch balance
 			balURL := fmt.Sprintf("%s/api/v1/balance/%s", activeURL, wallet)
 			balResp, err := m.httpClient.Get(balURL)
@@ -987,7 +996,7 @@ func (m *MinerEngine) startWebSocketTunnel() {
 	wsURL := getWSURL(nodeAddr, wallet)
 
 	go func() {
-		m.addLog(fmt.Sprintf("🔌 Khởi tạo WebSocket Tunnel: %s", wsURL), "info")
+		m.addLog(fmt.Sprintf("[TUNNEL] [INFO] Khoi tao WebSocket Tunnel: %s", wsURL), "info")
 
 		for {
 			select {
@@ -1018,12 +1027,12 @@ func (m *MinerEngine) startWebSocketTunnel() {
 			m.wsConn = conn
 			m.wsActive = true
 			m.mu.Unlock()
-			m.addLog("🟢 Đã kết nối WebSocket Tunnel tới VPS Node! Lắng nghe khối mới...", "success")
+			m.addLog("[TUNNEL] [SUCCESS] Ket noi WebSocket Tunnel toi VPS thanh cong. Dang lang nghe mau khoi moi...", "success")
 
 			for {
 				_, msg, err := conn.ReadMessage()
 				if err != nil {
-					m.addLog(fmt.Sprintf("⚠️ WebSocket Tunnel đứt kết nối: %v. Đang kết nối lại...", err), "warn")
+					m.addLog(fmt.Sprintf("[TUNNEL] [WARN] WebSocket Tunnel dut ket noi: %v. Dang thu ket noi lai...", err), "warn")
 					conn.Close()
 					m.mu.Lock()
 					m.wsActive = false
@@ -1034,7 +1043,17 @@ func (m *MinerEngine) startWebSocketTunnel() {
 
 				m.lastWorkMu.Lock()
 				m.lastWorkBytes = msg
+				if m.workCond != nil {
+					m.workCond.Broadcast() // Danh thuc ngay lap tuc tat ca cac luong dang cho khoi moi
+				}
 				m.lastWorkMu.Unlock()
+
+				var blockData struct {
+					Height uint64 `json:"height"`
+				}
+				if json.Unmarshal(msg, &blockData) == nil && blockData.Height > 0 {
+					m.addLog(fmt.Sprintf("[TUNNEL] [INFO] Nhan mau khoi #%d moi day ve tu VPS qua WebSocket Tunnel", blockData.Height), "info")
+				}
 			}
 		}
 	}()
@@ -1049,4 +1068,50 @@ func (m *MinerEngine) GetCachedWork() []byte {
 	copied := make([]byte, len(m.lastWorkBytes))
 	copy(copied, m.lastWorkBytes)
 	return copied
+}
+
+// WaitForNewWork cho doi mau khoi moi tu WebSocket Tunnel trong RAM cuc bo.
+// Ly do: Xu ly Long-polling ngay tai Local Proxy giup triet tieu 100% request HTTP len VPS qua WAN,
+// loai bo hoan toan hien tuong treo timeout 5s va giup GPU Miner nhan viec moi tuc thi (<1ms).
+func (m *MinerEngine) WaitForNewWork(currentHeight uint64, timeout time.Duration) []byte {
+	m.lastWorkMu.Lock()
+	defer m.lastWorkMu.Unlock()
+
+	// 1. Kiem tra neu cache RAM da co mau khoi khac chieu cao hien tai
+	if len(m.lastWorkBytes) > 0 {
+		var cachedData struct {
+			Height uint64 `json:"height"`
+		}
+		if json.Unmarshal(m.lastWorkBytes, &cachedData) == nil && cachedData.Height > 0 && cachedData.Height != currentHeight {
+			copied := make([]byte, len(m.lastWorkBytes))
+			copy(copied, m.lastWorkBytes)
+			return copied
+		}
+	}
+
+	if m.workCond == nil {
+		return nil
+	}
+
+	// 2. Cho su kien danh thuc tu WebSocket Tunnel voi thoi gian timeout gioi han
+	timer := time.AfterFunc(timeout, func() {
+		m.lastWorkMu.Lock()
+		m.workCond.Broadcast()
+		m.lastWorkMu.Unlock()
+	})
+	defer timer.Stop()
+
+	m.workCond.Wait()
+
+	if len(m.lastWorkBytes) > 0 {
+		var cachedData struct {
+			Height uint64 `json:"height"`
+		}
+		if json.Unmarshal(m.lastWorkBytes, &cachedData) == nil && cachedData.Height > 0 && cachedData.Height != currentHeight {
+			copied := make([]byte, len(m.lastWorkBytes))
+			copy(copied, m.lastWorkBytes)
+			return copied
+		}
+	}
+	return nil
 }

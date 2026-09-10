@@ -68,12 +68,20 @@ private:
             freeaddrinfo(res);
             return resp;
         }
+        DWORD tv = 2000; // Timeout 2 giay de tranh treo ket noi
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
+        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
 #else
         int sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
         if (sock < 0) {
             freeaddrinfo(res);
             return resp;
         }
+        struct timeval tv;
+        tv.tv_sec = 2;
+        tv.tv_usec = 0;
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
+        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
 #endif
 
         if (connect(sock, res->ai_addr, (int)res->ai_addrlen) != 0) {

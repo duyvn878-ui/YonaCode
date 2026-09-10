@@ -212,7 +212,10 @@ int main(int argc, char* argv[]) {
     httplib::Client client(node_ip, node_port);
 
     const uint32_t THREADS_PER_BLOCK = 256;
-    const uint32_t NUMBER_OF_BLOCKS = 32768; // 32768 blocks * 256 threads * 32 nonces = 268,435,456 nonces per run
+    // Tai sao giam NUMBER_OF_BLOCKS tu 32768 xuong 4096:
+    // Gia tri cu (32768) tao ra batch 268 trieu nonces khien GPU chay blocking mat 3-8 giay, khong the ngat kip khi tho dao khac dao duoc khoi.
+    // Gia tri 4096 (~33.5 trieu nonces) giup GPU kiem tra co dung moi 0.3-0.5 giay va ngat lap tuc ma khong lam suy giam tong toc do bam.
+    const uint32_t NUMBER_OF_BLOCKS = 4096;
     const uint64_t NONCES_PER_RUN = (uint64_t)THREADS_PER_BLOCK * NUMBER_OF_BLOCKS * 32;
 
     std::random_device rd;
@@ -233,11 +236,11 @@ int main(int argc, char* argv[]) {
         httplib::Response res = client.Get(getwork_path.c_str());
         if (res.status != 200) {
             if (res.status == 204) {
-                std::cout << "[GPU-MINER] 💤 Node has no active block template. Waiting 2 seconds..." << std::endl;
+                std::cout << "[MINER] [INFO] Node chua co mau khoi moi. Dang cho..." << std::endl;
             } else {
-                std::cerr << "[GPU-MINER] ❌ Failed to fetch work (Status: " << res.status << "). Retrying in 2 seconds..." << std::endl;
+                std::cerr << "[MINER] [WARN] Chua the lay mau khoi (HTTP " << res.status << "). Thu lai sau 1 giay..." << std::endl;
             }
-            std::this_thread::sleep_for(std::chrono::seconds(2));
+            std::this_thread::sleep_for(std::chrono::seconds(1));
             continue;
         }
 
@@ -261,7 +264,7 @@ int main(int argc, char* argv[]) {
         }
 
         if (header_hash_hex.empty() || target_hex.empty()) {
-            std::cerr << "[GPU-MINER] ⚠️ Received invalid block template from Node. Retrying..." << std::endl;
+            std::cerr << "[MINER] [WARN] Nhan mau khoi khong hop le tu Node. Dang thu lai..." << std::endl;
             std::this_thread::sleep_for(std::chrono::seconds(1));
             continue;
         }
@@ -279,7 +282,7 @@ int main(int argc, char* argv[]) {
             std::string merkle_root_hex = extract_string_field(res.body, "merkle_root");
             std::string difficulty_hex = extract_string_field(res.body, "difficulty");
             if (parent_hash_hex.empty() || merkle_root_hex.empty() || difficulty_hex.empty()) {
-                std::cerr << "[GPU-MINER] ⚠️ Mining Yona Hash at Height >= 38500 requires parent_hash, merkle_root, and difficulty, but received none. Retrying..." << std::endl;
+                std::cerr << "[MINER] [WARN] Khieu nai mau khoi Yona Hash thieu truong header. Dang thu lai..." << std::endl;
                 std::this_thread::sleep_for(std::chrono::seconds(1));
                 continue;
             }
@@ -293,8 +296,8 @@ int main(int argc, char* argv[]) {
             target_le[i] = target[31 - i];
         }
 
-        std::cout << "[MULTI-GPU-MINER] 🔨 Mining Block #" << height << " across " << target_gpus.size()
-                  << " GPU(s) (Session ID: " << session_id << ", Stress Level: " << intensity.load() << "%)" << std::endl;
+        std::cout << "[MINER] [INFO] Bat dau bam Khoi #" << height << " (Session: " << session_id
+                  << ", Cong suat: " << intensity.load() << "%) tren " << target_gpus.size() << " GPU" << std::endl;
 
         global_base_nonce = (((uint64_t)rand()) << 32) | rand();
         
@@ -303,7 +306,7 @@ int main(int argc, char* argv[]) {
         std::atomic<int> winning_gpu_id(-1);
         std::atomic<bool> stop_mining_task(false);
 
-        // Spawn parallel thread for each GPU
+        // Khoi tao luong bam song song cho tung GPU
         std::vector<std::thread> gpu_threads;
         for (size_t g_idx = 0; g_idx < target_gpus.size(); g_idx++) {
             int dev_id = target_gpus[g_idx];
@@ -334,9 +337,12 @@ int main(int argc, char* argv[]) {
                     local_nonce_offset += NONCES_PER_RUN * target_gpus.size();
 
                     if (success) {
-                        winning_nonce.store(found_nonce);
-                        winning_gpu_id.store(dev_id);
-                        solution_found.store(true);
+                        // Kiem tra lai neu trong luc tinh toan da co tin hieu dung tu tho dao khac
+                        if (!stop_mining_task.load()) {
+                            winning_nonce.store(found_nonce);
+                            winning_gpu_id.store(dev_id);
+                            solution_found.store(true);
+                        }
                         break;
                     }
 
@@ -352,7 +358,7 @@ int main(int argc, char* argv[]) {
             });
         }
 
-        // Monitoring and submission thread
+        // Luong theo doi su kien khoi moi de ngat tuc thi (Interrupt thread)
         std::atomic<bool> poll_thread_exit{false};
         std::thread poll_thread([&]() {
             httplib::Client poll_client(node_ip, node_port);
@@ -375,29 +381,29 @@ int main(int argc, char* argv[]) {
                         intensity.store(updated_intensity);
                     }
                     if ((active_height > 0 && active_height != height) || (!active_header.empty() && active_header != header_hash_hex)) {
-                        std::cout << "[MULTI-GPU-MINER] 🔄 Node published new block template (New Height: #" << active_height << "). Switching task..." << std::endl;
+                        std::cout << "[MINER] [INFO] Phat hien khoi #" << active_height 
+                                  << " tu Node (cu la #" << height << "). Dang ngat GPU de chuyen viec..." << std::endl;
                         stop_mining_task.store(true);
                         break;
                     }
                 } else if (check_res.status == 204 || check_res.status != 200) {
-                    std::this_thread::sleep_for(std::chrono::seconds(2));
+                    // HTTP 204: Local Proxy da doi soat trong RAM chua co khoi moi, tiep tuc sau 100ms
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 }
             }
         });
         
-        int checks_counter = 0;
         while (!solution_found.load() && !stop_mining_task.load()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
-            checks_counter++;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
-            // Hashrate reporting every 2 seconds
+            // Bao cao toc do bam moi 2 giay
             auto now = std::chrono::steady_clock::now();
             auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_hashrate_time).count();
             if (duration >= 2000) {
                 uint64_t current_total = total_hashes.exchange(0);
                 double hashrate = (double)current_total / (duration / 1000.0) / 1000000.0;
-                std::cout << "[MULTI-GPU-MINER] ⚡ Combined Hashrate: " << std::fixed << std::setprecision(2)
-                          << hashrate << " MH/s (" << target_gpus.size() << " GPUs active) | Height: #" << height << std::endl;
+                std::cout << "[MINER] [INFO] Toc do: " << std::fixed << std::setprecision(2)
+                          << hashrate << " MH/s | Khoi: #" << height << std::endl;
                 
                 uint64_t hashrate_h_s = (uint64_t)((double)current_total / (duration / 1000.0));
                 std::ostringstream hr_payload;
@@ -410,40 +416,42 @@ int main(int argc, char* argv[]) {
 
                 last_hashrate_time = now;
             }
-
-            // Periodic task update check is now handled by a dedicated Long-Polling thread
-            // to avoid blocking the hashrate reporter.
         }
 
         poll_thread_exit.store(true);
         if (poll_thread.joinable()) {
-            poll_thread.detach();
+            poll_thread.join(); // Thu hoi luong sach se, loai bo ro ri tai nguyen OS
         }
 
-        // Wait for all GPU threads to finish
+        // Cho tat ca cac luong GPU hoan tat dot chay hien tai
         for (auto& th : gpu_threads) {
             if (th.joinable()) th.join();
         }
 
-        // Submit block solution if found by any GPU AND task was not aborted/stale
-        if (solution_found.load() && !stop_mining_task.load()) {
-            uint64_t found_nonce = winning_nonce.load();
-            int dev_id = winning_gpu_id.load();
-            std::cout << "[MULTI-GPU-MINER] 🏆 Success! GPU #" << dev_id << " found valid nonce: "
-                      << found_nonce << " for Block #" << height << std::endl;
-
-            std::ostringstream json_payload;
-            if (!wallet_address.empty()) {
-                json_payload << "{\"nonce\":" << found_nonce << ",\"session_id\":" << session_id << ",\"address\":\"" << wallet_address << "\"}";
+        // Nop loi giai neu tim thay va khoi chua bi tho dao khac giai mat
+        if (solution_found.load()) {
+            if (stop_mining_task.load()) {
+                std::cout << "[MINER] [WARN] Khoi #" << height 
+                          << " da duoc tho dao khac giai truoc do. Huy nop loi giai cu (Zero Stale Submission)." << std::endl;
             } else {
-                json_payload << "{\"nonce\":" << found_nonce << ",\"session_id\":" << session_id << "}";
-            }
+                uint64_t found_nonce = winning_nonce.load();
+                int dev_id = winning_gpu_id.load();
+                std::cout << "[MINER] [SUCCESS] GPU #" << dev_id << " tim thay Nonce: "
+                          << found_nonce << " cho Khoi #" << height << std::endl;
 
-            httplib::Response submit_res = client.Post(submitwork_path.c_str(), json_payload.str(), "application/json");
-            if (submit_res.status == 200) {
-                std::cout << "[MULTI-GPU-MINER] ✅ Block/Share submitted successfully!" << std::endl;
-            } else {
-                std::cerr << "[MULTI-GPU-MINER] ❌ Failed to submit block/share (Status: " << submit_res.status << ")" << std::endl;
+                std::ostringstream json_payload;
+                if (!wallet_address.empty()) {
+                    json_payload << "{\"nonce\":" << found_nonce << ",\"session_id\":" << session_id << ",\"address\":\"" << wallet_address << "\"}";
+                } else {
+                    json_payload << "{\"nonce\":" << found_nonce << ",\"session_id\":" << session_id << "}";
+                }
+
+                httplib::Response submit_res = client.Post(submitwork_path.c_str(), json_payload.str(), "application/json");
+                if (submit_res.status == 200) {
+                    std::cout << "[MINER] [SUCCESS] Nop khoi #" << height << " len mang thanh cong!" << std::endl;
+                } else {
+                    std::cerr << "[MINER] [WARN] Nop khoi #" << height << " that bai (Ma loi HTTP: " << submit_res.status << ")" << std::endl;
+                }
             }
         }
     }

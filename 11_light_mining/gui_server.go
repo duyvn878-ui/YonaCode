@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -134,7 +135,7 @@ func (s *GUIServer) EnsureStarted() {
 	}
 
 	addr := fmt.Sprintf("127.0.0.1:%d", s.port)
-	log.Printf("[SERVER] 🚀 Web UI & Internal Proxy listening on http://%s", addr)
+	log.Printf("[PROXY] [INFO] Web UI & Local Proxy khoi chay tren http://%s", addr)
 	server := &http.Server{Handler: mux}
 	server.Serve(l)
 }
@@ -228,6 +229,40 @@ func (s *GUIServer) handleProxyV1(w http.ResponseWriter, r *http.Request) {
 		reqPath = "/api/v1/miner/submitwork"
 	}
 
+	// Uu tien kiem tra mau khoi tu bo dem RAM WebSocket (Zero WAN Latency).
+	// Ly do: WebSocket Tunnel giu ket noi truc tiep voi VPS va nhan du lieu day chu dong (Push).
+	// Khi GPU miner kiem tra viec moi, neu RAM da co san mau khoi khac chieu cao miner dang bam,
+	// tra ve ngay lap tuc ma khong can gui them request HTTP qua Internet giup giam triet de do tre.
+	if isGetWork {
+		reqHeightStr := r.URL.Query().Get("current_height")
+		if reqHeightStr == "" {
+			// Miner lay viec khoi dau
+			if cachedWork := s.engine.GetCachedWork(); cachedWork != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				w.Write(cachedWork)
+				return
+			}
+		} else {
+			// Miner thuc hien Long-polling de phat hien khoi moi:
+			// Cho doi tuc thi trong RAM voi timeout 800ms bang workCond.
+			// Neu co khoi moi tu WebSocket: tra ve ngay lap tuc (<1ms).
+			// Neu het 800ms chua co khoi moi: tra ve HTTP 204 No Content de miner tiep tuc bam,
+			// KHONG gui request ra Internet gay timeout 5 giay va ton bang thong WAN.
+			if reqHeight, err := strconv.ParseUint(reqHeightStr, 10, 64); err == nil {
+				newWork := s.engine.WaitForNewWork(reqHeight, 800*time.Millisecond)
+				if newWork != nil {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					w.Write(newWork)
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
+	}
+
 	bodyBytes, _ := io.ReadAll(r.Body)
 
 	var resp *http.Response
@@ -305,10 +340,10 @@ func (s *GUIServer) handleProxyV1(w http.ResponseWriter, r *http.Request) {
 				w.Write(respBody)
 			}
 			s.engine.RecordMinedBlock(currentHeight, rewardVal)
-			s.engine.addLog(fmt.Sprintf("🎉 Nộp khối #%d thành công tới VPS Node", currentHeight), "success")
+			s.engine.addLog(fmt.Sprintf("[PROXY] [SUCCESS] Nop khoi #%d thanh cong toi VPS Node", currentHeight), "success")
 			return
 		} else {
-			s.engine.addLog(fmt.Sprintf("⚠️ Nộp khối tới VPS Node thất bại (HTTP %d)", resp.StatusCode), "warn")
+			s.engine.addLog(fmt.Sprintf("[PROXY] [WARN] Nop khoi toi VPS Node that bai (HTTP %d)", resp.StatusCode), "warn")
 		}
 	}
 

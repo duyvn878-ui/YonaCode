@@ -70,7 +70,7 @@ func (s *VPSProxyServer) registerClient(address string, client *WSClient) {
 	s.clientsMu.Lock()
 	defer s.clientsMu.Unlock()
 	s.clients[address] = append(s.clients[address], client)
-	log.Printf("[VPS-PROXY] 👤 Client đã kết nối cho địa chỉ %s (Tổng số client cho ví này: %d)", address, len(s.clients[address]))
+	log.Printf("[VPS-PROXY] [INFO] Client da ket noi cho dia chi %s (Tong so client cho vi nay: %d)", address, len(s.clients[address]))
 }
 
 func (s *VPSProxyServer) unregisterClient(address string, client *WSClient) {
@@ -80,7 +80,7 @@ func (s *VPSProxyServer) unregisterClient(address string, client *WSClient) {
 	for i, c := range conns {
 		if c == client {
 			s.clients[address] = append(conns[:i], conns[i+1:]...)
-			log.Printf("[VPS-PROXY] 👤 Client đã ngắt kết nối cho địa chỉ %s", address)
+			log.Printf("[VPS-PROXY] [INFO] Client da ngat ket noi cho dia chi %s", address)
 			break
 		}
 	}
@@ -93,14 +93,14 @@ func (s *VPSProxyServer) pushTemplateToAddress(address string) {
 	targetURL := fmt.Sprintf("%s/api/v1/miner/getwork?address=%s", s.nodeURL, address)
 	resp, err := s.httpClient.Get(targetURL)
 	if err != nil {
-		log.Printf("[VPS-PROXY] ❌ Lỗi khi lấy mẫu khối cho %s: %v", address, err)
+		log.Printf("[VPS-PROXY] [WARN] Loi khi lay mau khoi cho %s: %v", address, err)
 		return
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil || resp.StatusCode != 200 {
-		log.Printf("[VPS-PROXY] ❌ Node trả về trạng thái %d cho mẫu khối %s", resp.StatusCode, address)
+		log.Printf("[VPS-PROXY] [WARN] Node tra ve trang thai %d cho mau khoi %s", resp.StatusCode, address)
 		return
 	}
 
@@ -119,7 +119,7 @@ func (s *VPSProxyServer) pushTemplateToAddress(address string) {
 		err := client.conn.WriteMessage(websocket.TextMessage, body)
 		client.mu.Unlock()
 		if err != nil {
-			log.Printf("[VPS-PROXY] ❌ Gửi mẫu khối đến WS client thất bại: %v", err)
+			log.Printf("[VPS-PROXY] [WARN] Gui mau khoi den WS client that bai: %v", err)
 			client.conn.Close()
 			s.unregisterClient(address, client)
 		}
@@ -129,13 +129,13 @@ func (s *VPSProxyServer) pushTemplateToAddress(address string) {
 func (s *VPSProxyServer) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	address := r.URL.Query().Get("address")
 	if address == "" {
-		http.Error(w, "Thiếu tham số địa chỉ (address)", http.StatusBadRequest)
+		http.Error(w, "Thieu tham so dia chi (address)", http.StatusBadRequest)
 		return
 	}
 
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
-		log.Printf("[VPS-PROXY] ❌ Nâng cấp WebSocket thất bại: %v", err)
+		log.Printf("[VPS-PROXY] [WARN] Nang cap WebSocket that bai: %v", err)
 		return
 	}
 
@@ -169,7 +169,8 @@ func (s *VPSProxyServer) handleWebSocket(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *VPSProxyServer) startBlockMonitor() {
-	ticker := time.NewTicker(250 * time.Millisecond)
+	// Giam ticker tu 250ms xuong 100ms de phat hien khoi moi tu cac node ngoai nhanh gap 2.5 lan
+	ticker := time.NewTicker(100 * time.Millisecond)
 	go func() {
 		for range ticker.C {
 			resp, err := s.httpClient.Get(s.nodeURL + "/api/v1/status")
@@ -192,7 +193,7 @@ func (s *VPSProxyServer) startBlockMonitor() {
 					s.mu.Unlock()
 
 					if height > oldHeight && oldHeight > 0 {
-						log.Printf("[VPS-PROXY] 🔔 Phát hiện chiều cao mới: #%d (cũ là #%d). Đang đẩy mẫu khối mới tới tất cả các client...", height, oldHeight)
+						log.Printf("[VPS-PROXY] [INFO] Phat hien chieu cao moi: #%d (cu la #%d). Dang day mau khoi moi toi tat ca client...", height, oldHeight)
 						s.clientsMu.Lock()
 						activeAddresses := make([]string, 0, len(s.clients))
 						for addr := range s.clients {
@@ -405,9 +406,9 @@ func (s *VPSProxyServer) handleSubmitWork(w http.ResponseWriter, r *http.Request
 	w.WriteHeader(resp.StatusCode)
 
 	if resp.StatusCode == 200 {
-		// Nút vừa chấp nhận khối mới! Lập tức thông báo cho TOÀN BỘ thợ đào đang kết nối qua WebSocket ngắt khối cũ
+		log.Printf("[VPS-PROXY] [SUCCESS] Khoi moi duoc Node chap nhan. Dang day mau khoi moi toi toan bo tho dao...")
 		go func() {
-			time.Sleep(20 * time.Millisecond) // Chờ lõi Node cập nhật trạng thái đỉnh chuỗi
+			time.Sleep(20 * time.Millisecond) // Cho loi Node cap nhat trang thai dinh chuoi
 			s.clientsMu.Lock()
 			activeAddresses := make([]string, 0, len(s.clients))
 			for addr := range s.clients {
