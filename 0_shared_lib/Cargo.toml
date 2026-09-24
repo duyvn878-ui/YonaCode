@@ -43,6 +43,14 @@ path = "src/bin/temp_solver.rs"
 name = "check_daa_history"
 path = "src/bin/check_daa_history.rs"
 
+[[bin]]
+name = "make_ledger_checkpoint"
+path = "src/bin/make_ledger_checkpoint.rs"
+
+[[bin]]
+name = "compact_clean_db"
+path = "src/bin/compact_clean_db.rs"
+
 [dependencies]
 ahash = "0.8"
 libc = "0.2"

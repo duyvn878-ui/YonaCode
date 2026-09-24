@@ -92,8 +92,7 @@ func (bm *BanManager) loadStaticPeers() {
 }
 
 func (bm *BanManager) saveStaticPeers() {
-	bm.mu.Lock()
-	defer bm.mu.Unlock()
+	bm.mu.RLock()
 	filePath := filepath.Join(bm.dbPath, "static_peers.json")
 	config := struct {
 		StaticPeers   []StaticPeer `json:"static_peers"`
@@ -102,8 +101,12 @@ func (bm *BanManager) saveStaticPeers() {
 		StaticPeers:   bm.staticPeers,
 		IsolationMode: bm.isolationMode,
 	}
-	data, _ := json.MarshalIndent(config, "", "  ")
-	_ = os.WriteFile(filePath, data, 0644)
+	data, err := json.MarshalIndent(config, "", "  ")
+	bm.mu.RUnlock()
+
+	if err == nil {
+		_ = os.WriteFile(filePath, data, 0644)
+	}
 }
 
 func (bm *BanManager) GetStaticPeers() []StaticPeer {
@@ -147,8 +150,11 @@ func (bm *BanManager) IsAllStaticOffline() bool {
 }
 
 func (bm *BanManager) IsStaticPeerID(id peer.ID) bool {
+	bm.mu.RLock()
+	defer bm.mu.RUnlock()
+	idStr := id.String()
 	for _, p := range bm.staticPeers {
-		if p.ID == id.String() {
+		if p.ID == idStr {
 			return true
 		}
 	}

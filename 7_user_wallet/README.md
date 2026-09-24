@@ -1,32 +1,39 @@
-# React + TypeScript + Vite
+# 👛 YonaCode Desktop & Mobile Wallet (`7_user_wallet`)
+> **Non-Custodial Multi-Platform Client Application**  
+> *Ed25519 Cryptography • BIP39 Standard • Offline Signing • React + TypeScript*
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+---
 
-Currently, two official plugins are available:
+## 📌 Tổng quan Module (Overview)
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+`7_user_wallet` là ứng dụng ví không lưu ký (Non-Custodial) chính thức của YonaCode ($YGO$), hỗ trợ phát hành cho Desktop (Windows/Linux/macOS qua Electron) và Di động (Android qua Capacitor).
 
-## React Compiler
+---
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+## 🔐 Thuật toán Khóa & An toàn Mật mã
 
-## Expanding the Oxlint configuration
+Hệ thống áp dụng công thức mật mã một chiều nghiêm ngặt:
 
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `oxlint-tsgolint` and editing `.oxlintrc.json`:
+$$\text{Seed} = \text{PBKDF2}(\text{mnemonic}, \text{"mnemonic"}, 2048, 64, \text{SHA512})$$
+$$\text{KeyPair} = \text{Ed25519}(\text{SHA256}(\text{Seed}))$$
 
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+- **Quy tắc 1 Mnemonic = 1 Địa chỉ ví duy nhất:** Loại bỏ hoàn toàn Derivation Index phức tạp (BIP44) nhằm triệt tiêu nguy cơ người dùng gửi nhầm địa chỉ hoặc thất lạc tài sản do lệch đường dẫn dẫn xuất (Derivation Path).
+- **Ký Offline Tuyệt đối:** Private Key và Mnemonic chỉ lưu trong bộ nhớ tạm mã hóa của thiết bị, không bao giờ được gửi qua mạng hay lưu trữ trên máy chủ trung gian.
+
+---
+
+## 🛠️ Hướng dẫn Phát triển & Đóng gói
+
+```bash
+# Cài đặt thư viện
+npm install
+
+# Khởi chạy môi trường phát triển (Dev)
+npm run dev
+
+# Đóng gói bản phân phối Desktop Electron
+npm run build:electron
+
+# Đóng gói bản Android APK
+npm run build:apk
 ```
-
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.

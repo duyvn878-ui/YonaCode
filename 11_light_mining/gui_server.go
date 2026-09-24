@@ -210,12 +210,11 @@ func (s *GUIServer) handleProxyV1(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Các địa chỉ mặc định dự phòng cho VPS YonaCode, ưu tiên cổng Proxy (28888) và giao thức HTTPS
-	// nhằm ngăn chặn lỗi chuyển hướng 301 biến đổi phương thức HTTP POST thành GET.
+	// Tuyệt đối KHÔNG đưa http://110.172.28.103 (cổng 80 Web tĩnh) vào đây vì cổng 80 từ chối phương thức POST (HTTP 405).
 	nodeCandidates = append(nodeCandidates,
 		"http://110.172.28.103:28888",
 		"https://explorer.yonacode.com",
 		"https://110.172.28.103",
-		"http://110.172.28.103",
 	)
 
 
@@ -286,8 +285,11 @@ func (s *GUIServer) handleProxyV1(w http.ResponseWriter, r *http.Request) {
 		}
 
 		resp, err = s.httpClient.Do(req)
-		if err == nil && resp.StatusCode == 200 {
-			break
+		if err == nil {
+			// Khi nộp khối: nếu endpoint đã phản hồi HTTP thì dừng ngay, tránh fallback bừa bãi
+			if isSubmitWork || resp.StatusCode == 200 {
+				break
+			}
 		}
 		if resp != nil {
 			resp.Body.Close()
@@ -343,7 +345,18 @@ func (s *GUIServer) handleProxyV1(w http.ResponseWriter, r *http.Request) {
 			s.engine.addLog(fmt.Sprintf("[PROXY] [SUCCESS] Nop khoi #%d thanh cong toi VPS Node", currentHeight), "success")
 			return
 		} else {
-			s.engine.addLog(fmt.Sprintf("[PROXY] [WARN] Nop khoi toi VPS Node that bai (HTTP %d)", resp.StatusCode), "warn")
+			// Đọc chi tiết lỗi từ node để hiển thị rõ ràng lên giao diện
+			respBody, _ := io.ReadAll(resp.Body)
+			errDetail := strings.TrimSpace(string(respBody))
+			if errDetail != "" {
+				s.engine.addLog(fmt.Sprintf("[PROXY] [WARN] Nop khoi that bai (HTTP %d): %s", resp.StatusCode, errDetail), "warn")
+			} else {
+				s.engine.addLog(fmt.Sprintf("[PROXY] [WARN] Nop khoi that bai (HTTP %d)", resp.StatusCode), "warn")
+			}
+			// Chuyển tiếp đúng mã lỗi và nội dung về cho miner client
+			w.WriteHeader(resp.StatusCode)
+			w.Write(respBody)
+			return
 		}
 	}
 

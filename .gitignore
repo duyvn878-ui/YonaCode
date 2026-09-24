@@ -10,10 +10,16 @@ build_win_only.bat
 
 # Ignore build target directories
 /0_shared_lib/target_linux/
+/0_shared_lib/target_linux_musl/
 /0_shared_lib/target_test/
 /0_shared_lib/target_win/
+/0_shared_lib/target_fresh/
 /node/
 /target/
+/win_target/
+/win_target_dll/
+/win_target_fresh/
+/win_target_fresh_dll/
 
 # Ignore compiled binaries and temporary folders
 /bbuild/

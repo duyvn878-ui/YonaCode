@@ -26,6 +26,26 @@ Author / Founder: **Vo Nhat Thien**
 
 ---
 
+## 🏛️ Technical Architecture & Module Directory Map
+
+| Module Path | Technology | Core Responsibilities & Specifications |
+| :--- | :--- | :--- |
+| [`0_shared_lib`](./0_shared_lib/README.md) | Rust 2021 | Consensus Primitives, VNT 2.0 Engine, RocksDB State Manager & Cryptography |
+| [`1_proto_defs`](./1_proto_defs/README.md) | Protobuf v3 | Canonical Wire-Format Specs, gRPC Definitions & Cross-Language Models |
+| [`2_miner_core`](./2_miner_core/README.md) | Rust / Go Bridge | High-Performance Multi-Threaded CPU Miner Engine & Thread Orchestrator |
+| [`5_node_p2p`](./5_node_p2p/README.md) | Go (Libp2p) | GossipSub Mesh, Anti-DDoS BanManager Shield & Fast Ledger Sync Engine |
+| [`6_user_interface`](./6_user_interface/README.md) | Go / Web UI | Tactical Matrix V2.0 Full Node Control Center & Real-Time Telemetry |
+| [`7_user_wallet`](./7_user_wallet/README.md) | React / TypeScript | Non-Custodial Desktop/Mobile Wallet with Offline Ed25519 Signing |
+| [`8_miner_gpu`](./8_miner_gpu/README.md) | Modern C++ / CUDA | GPU Miner Solver for NVIDIA CUDA with Async Hash Kernels |
+| [`8_wallet_gateway`](./8_wallet_gateway/README.md) | Go / REST / gRPC | High-Throughput Microservice Bridge & Local Fast Transaction Indexer |
+| [`9_mining_pool`](./9_mining_pool/README.md) | Go / Stratum | Stratum Pool Architecture, VarDiff & Automatic Payout Engine |
+| [`10_miner_hiveos`](./10_miner_hiveos/README.md) | Shell / Go | Enterprise Mining Rig OS Integration, Flight Sheets & Telemetry Reporter |
+| [`11_light_mining`](./11_light_mining/README.md) | Go / Web UI | Zero-Sync Light Miner Client, BIP39 Tool & Local GUI Proxy Server |
+| [`proto`](./proto/README.md) | Generated Go | Pre-compiled Protocol Buffer Stubs & gRPC Service Interfaces |
+| [`yona_hash`](./yona_hash/README.md) | Rust / C++ | ASIC-Resistant Memory-Hard Hash Algorithm Specification |
+
+---
+
 ## 🎯 Vision & Strategic Positioning
 
 ### 1. Competing with Bitcoin Instead of Tech Altcoins (Why We Don't Fight Solana or Sui)
