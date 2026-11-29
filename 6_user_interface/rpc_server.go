@@ -143,6 +143,12 @@ type TxResponse struct {
 	Nonce         uint64 `json:"nonce"`
 }
 
+// seedCacheEntry lưu trữ seed trong RAM kèm thời gian hết hạn TTL để dọn dẹp tự động
+type seedCacheEntry struct {
+	seed      []byte
+	expiresAt time.Time
+}
+
 type RPCServer struct {
 	pb_block.UnimplementedBlockchainServiceServer
 	pb_block.UnimplementedMinerGatewayServer
@@ -213,7 +219,7 @@ type RPCServer struct {
 	newBlockCond    *sync.Cond    // [MINER-LONG-POLL] Điều phối Long-Polling cho thợ đào
 
 	// [V7.0 PERFORMANCE] Seed Cache: Lưu tạm seed đã giải mã để tránh Argon2id lặp lại
-	seedCache   map[string][]byte
+	seedCache   map[string]seedCacheEntry
 	seedCacheMu sync.RWMutex
 
 	// [V7.3 PERFORMANCE] Balance Cache: Giảm tải FFI Bridge
@@ -298,7 +304,7 @@ func NewRPCServer(br *go_bridge.Bridge, netMgr *node_p2p.NetworkManager, port in
 		historyWriteChan:   make(chan struct{}, 1),
 		dbPath:             filepath.Clean(app.dbPath), // [V1.65 PORTABLE] Chuẩn hóa đường dẫn để hoạt động trên mọi máy
 		rateLimiters:       make(map[string]*tokenBucket),
-		seedCache:          make(map[string][]byte),
+		seedCache:          make(map[string]seedCacheEntry),
 		balanceCache:       make(map[string]uint64),
 		balanceCacheTime:   make(map[string]time.Time),
 		avgBlockTimeCache:  make(map[uint64]float64),
@@ -546,7 +552,32 @@ func NewRPCServer(br *go_bridge.Bridge, netMgr *node_p2p.NetworkManager, port in
 		}
 	}()
 
+	// [SECURITY] Khởi động luồng dọn dẹp và zeroize các Seed nhạy cảm hết hạn khỏi RAM
+	go s.startSeedCacheSweeper()
+
 	return s
+}
+
+// startSeedCacheSweeper định kỳ dọn dẹp và zeroize các seed quá hạn khỏi RAM.
+// Tại sao: Ngăn chặn việc lưu trữ Private Key/Seed vô thời hạn trong bộ nhớ đệm RAM,
+// giảm thiểu tối đa bề mặt tấn công Memory Dump/Cold Boot mà vẫn duy trì hiệu năng cao khi gửi giao dịch liên tục.
+func (s *RPCServer) startSeedCacheSweeper() {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		s.seedCacheMu.Lock()
+		now := time.Now()
+		for k, entry := range s.seedCache {
+			if now.After(entry.expiresAt) {
+				// Xóa sạch bộ nhớ nhạy cảm trước khi giải phóng con trỏ
+				for i := range entry.seed {
+					entry.seed[i] = 0
+				}
+				delete(s.seedCache, k)
+			}
+		}
+		s.seedCacheMu.Unlock()
+	}
 }
 
 // [V35 CONCORDANCE] SyncBlockToTracker: Cập nhật trạng thái giao dịch ngay khi khối được băm xong
@@ -2704,7 +2735,10 @@ func (s *RPCServer) startAlertPoller() {
 	client := &http.Client{
 		Timeout: 5 * time.Second,
 	}
-	pubKeyAdmin := "680303fe459c4622e35c279347755db9b1139776fab81f83d8eaa141fa080146"
+	pubKeyAdmin := os.Getenv("YONA_ALERT_ADMIN_PUBKEY")
+	if pubKeyAdmin == "" {
+		pubKeyAdmin = "680303fe459c4622e35c279347755db9b1139776fab81f83d8eaa141fa080146"
+	}
 	url := "https://raw.githubusercontent.com/duyvn878/YonaCode/main/alert.json"
 
 	ticker := time.NewTicker(1 * time.Minute)
@@ -3466,12 +3500,16 @@ func (s *RPCServer) handleSendTx(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// [V7.0 PERFORMANCE] Thử lấy seed từ cache để tránh Argon2id (Stress test bottleneck)
-	s.seedCacheMu.Lock()
+	s.seedCacheMu.RLock()
 	cacheKey := senderHex + ":" + req.Password
-	seed, cached := s.seedCache[cacheKey]
-	s.seedCacheMu.Unlock()
+	cachedEntry, cached := s.seedCache[cacheKey]
+	s.seedCacheMu.RUnlock()
 
-	if !cached {
+	var seed []byte
+	if cached && time.Now().Before(cachedEntry.expiresAt) {
+		seed = cachedEntry.seed
+		log.Printf("[RPC-DEBUG] 🚀 Seed Cache HIT (Instant decryption) - %v", time.Since(start))
+	} else {
 		var err error
 		seed, err = s.walletMgr.GetSeed(senderHex, req.Password)
 		if err != nil {
@@ -3480,13 +3518,14 @@ func (s *RPCServer) handleSendTx(w http.ResponseWriter, r *http.Request) {
 			json.NewEncoder(w).Encode(map[string]string{"status": "Error", "message": "Sai mật khẩu bảo vệ ví!"})
 			return
 		}
-		// Cache lại seed
+		// Cache lại seed với thời gian sống TTL 60 giây để tối ưu bảo mật
 		s.seedCacheMu.Lock()
-		s.seedCache[cacheKey] = seed
+		s.seedCache[cacheKey] = seedCacheEntry{
+			seed:      seed,
+			expiresAt: time.Now().Add(60 * time.Second),
+		}
 		s.seedCacheMu.Unlock()
 		log.Printf("[RPC-DEBUG] 🔐 Seed Cache MISS (Argon2id calculated) - %v", time.Since(start))
-	} else {
-		log.Printf("[RPC-DEBUG] 🚀 Seed Cache HIT (Instant decryption) - %v", time.Since(start))
 	}
 
 	// 2. [V1.3 - PHỤ LỤC H] Tính toán Phí đa tầng và Anti-Spam
@@ -6450,6 +6489,19 @@ func (s *RPCServer) handleMempoolPurge(w http.ResponseWriter, r *http.Request) {
 
 // [PURGE] handlePurgeData: Xóa sạch dữ liệu Node (Hard Reset) khi bị kẹt
 func (s *RPCServer) handlePurgeData(w http.ResponseWriter, r *http.Request) {
+	// LỚP KIỂM SOÁT BẢO MẬT: Chỉ cho phép thực thi từ Localhost
+	clientIP := strings.Split(r.RemoteAddr, ":")[0]
+	isLocal := clientIP == "127.0.0.1" || clientIP == "::1" || clientIP == "localhost" || strings.HasPrefix(r.RemoteAddr, "127.0.0.1:") || strings.HasPrefix(r.RemoteAddr, "[::1]:")
+	if !isLocal {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"success": false,
+			"message": "Chỉ cho phép thực thi từ Localhost để bảo vệ an toàn hệ thống!",
+		})
+		return
+	}
+
 	// 1. Kiểm tra mã xác nhận trong body
 	var req struct {
 		Code string `json:"code"`
@@ -6459,21 +6511,27 @@ func (s *RPCServer) handlePurgeData(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Yêu cầu mã xác nhận đúng như : 01900
-	// Ghi chú: Mã "01900" ở đây hoạt động tương tự như việc GitHub yêu cầu gõ chữ "DELETE"
-	// trước khi xóa một repository. Nó là một bước xác nhận (Confirmation PIN) trên giao diện Web UI
-	// để ngăn chặn người dùng vô tình bấm nhầm nút "Xóa dữ liệu" hoặc "Reset".
-	if req.Code != "01900" {
+	adminPin := os.Getenv("YONA_ADMIN_PIN")
+	if adminPin == "" {
+		adminPin = "01900"
+	}
+	expectedToken := ""
+	if s.bridge != nil {
+		expectedToken = s.bridge.GetAuthToken()
+	}
+
+	isValidAuth := (req.Code == adminPin) || (expectedToken != "" && req.Code == expectedToken)
+	if !isValidAuth {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusForbidden)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"success": false,
-			"message": "Mã xác nhận sai! Vui lòng nhập đúng mã '01900' để thực hiện xóa dữ liệu.",
+			"message": "Mã xác nhận sai! Lệnh bị từ chối.",
 		})
 		return
 	}
 
-	log.Printf("[PURGE] 🚨 NHẬN LỆNH XÓA DỮ LIỆU TỪ UI (Xác nhận bởi 01900)")
+	log.Printf("[PURGE] 🚨 NHẬN LỆNH XÓA DỮ LIỆU TỪ UI (Đã xác thực hợp lệ)")
 
 	// 2. Dừng Bridge để giải phóng RocksDB
 	if s.bridge != nil {
@@ -6520,13 +6578,26 @@ func (s *RPCServer) handlePurgeData(w http.ResponseWriter, r *http.Request) {
 // Bảo mật: Chỉ cho phép từ localhost + Yêu cầu mã xác nhận 01900.
 // ============================================================================
 func (s *RPCServer) handleEmergencyReset(w http.ResponseWriter, r *http.Request) {
+	// LỚP KIỂM SOÁT BẢO MẬT: Chỉ cho phép thực thi từ Localhost
+	clientIP := strings.Split(r.RemoteAddr, ":")[0]
+	isLocal := clientIP == "127.0.0.1" || clientIP == "::1" || clientIP == "localhost" || strings.HasPrefix(r.RemoteAddr, "127.0.0.1:") || strings.HasPrefix(r.RemoteAddr, "[::1]:")
+	if !isLocal {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"success": false,
+			"message": "Chỉ cho phép thực thi từ Localhost để bảo vệ an toàn hệ thống!",
+		})
+		return
+	}
+
 	// =================== [LỚP 1] CẢNH VỆ VÒNG NGOÀI ===================
 	// Xác thực đầu vào: Kiểm tra định dạng, kích thước, kiểu dữ liệu
 	var req struct {
 		BlocksToRemove uint64 `json:"blocks_to_remove"` // Số khối muốn xóa (lùi về)
 		TargetHeight   uint64 `json:"target_height"`    // Chiều cao khối đích muốn quay về (tùy chọn)
 		TargetHash     string `json:"target_hash"`      // Mã băm nhánh đúng muốn quay về (tùy chọn mới)
-		Code           string `json:"code"`             // Mã xác nhận (01900)
+		Code           string `json:"code"`             // Mã xác nhận (01900 hoặc admin PIN / authToken)
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1024)).Decode(&req); err != nil {
 		w.Header().Set("Content-Type", "application/json")
@@ -6540,7 +6611,17 @@ func (s *RPCServer) handleEmergencyReset(w http.ResponseWriter, r *http.Request)
 	defer r.Body.Close()
 
 	// =================== [LỚP 2] AN NINH NỘI BỘ ===================
-	if req.Code != "01900" {
+	adminPin := os.Getenv("YONA_ADMIN_PIN")
+	if adminPin == "" {
+		adminPin = "01900"
+	}
+	expectedToken := ""
+	if s.bridge != nil {
+		expectedToken = s.bridge.GetAuthToken()
+	}
+
+	isValidAuth := (req.Code == adminPin) || (expectedToken != "" && req.Code == expectedToken)
+	if !isValidAuth {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusForbidden)
 		json.NewEncoder(w).Encode(map[string]interface{}{
@@ -7759,7 +7840,7 @@ func (s *RPCServer) handlePrepareUnsignedTx(w http.ResponseWriter, r *http.Reque
 		Sender:          &pb_block.Address{Value: senderBytes},
 		Receiver:        &pb_block.Address{Value: receiverBytes},
 		Amount:          req.Amount,
-		Fee:             displayFee,
+		Fee:             baseFee,
 		Nonce:           expectedNonce,
 		Timestamp:       nowTs,
 		RecentBlockHash: recentBlockHash,
@@ -7776,7 +7857,9 @@ func (s *RPCServer) handlePrepareUnsignedTx(w http.ResponseWriter, r *http.Reque
 		"sender":            "0x" + senderHex,
 		"receiver":          "0x" + receiverHex,
 		"amount":            req.Amount,
-		"fee":               displayFee,
+		"fee":               baseFee,
+		"creation_fee":      creationFee,
+		"total_cost":        totalCost,
 		"nonce":             expectedNonce,
 		"timestamp":         nowTs,
 		"recent_block_hash": "0x" + hex.EncodeToString(recentBlockHash),

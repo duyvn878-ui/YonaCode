@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	node_p2p "btc_genz/5_node_p2p"
 	pb_block "btc_genz/proto"
 
 	"google.golang.org/protobuf/proto"
@@ -86,10 +87,29 @@ func (p *MiningPool) processBlockPayout(
 			Fee:       txFee,
 			Nonce:     *lastNonce,
 			Timestamp: uint64(time.Now().Unix()),
+			ChainId:   25062025,
 		}
 
-		if len(privKey) == 64 {
-			sig := ed25519.Sign(privKey, []byte("payout"))
+		// Trích xuất mã băm khối gần nhất từ bridge để chống Replay Attack
+		if b, ok := bridge.(interface{ GetBlockHash(height uint64) []byte }); ok && height > 0 {
+			tx.RecentBlockHash = b.GetBlockHash(height)
+		} else if b, ok := bridge.(interface{ GetCurrentVersion() uint64; GetBlockHash(height uint64) []byte }); ok {
+			ver := b.GetCurrentVersion()
+			if ver > 0 {
+				tx.RecentBlockHash = b.GetBlockHash(ver)
+			}
+		}
+
+		// Ký giao dịch chuẩn theo Signing Hash Native (không ký chuỗi cứng)
+		var signingKey ed25519.PrivateKey
+		if len(privKey) == ed25519.PrivateKeySize {
+			signingKey = ed25519.PrivateKey(privKey)
+		} else if len(privKey) == ed25519.SeedSize {
+			signingKey = ed25519.NewKeyFromSeed(privKey)
+		}
+		if signingKey != nil {
+			signingHash := node_p2p.GetSigningHashNative(tx)
+			sig := ed25519.Sign(signingKey, signingHash)
 			tx.Signature = &pb_block.Signature{
 				Value: sig,
 			}

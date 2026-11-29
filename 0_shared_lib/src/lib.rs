@@ -687,6 +687,21 @@ pub fn process_new_block(block_raw: Vec<u8>) -> ProcessNewBlockResponse {
         return ProcessNewBlockResponse { status: 1, error_msg: exec_res.error_msg };
     }
 
+    // [VANGUARD-CONSENSUS] Kiểm toán State Root (Chống lệch sổ cái)
+    let declared_state_root = header.state_root.as_ref().map(|r| r.value.clone()).unwrap_or_default();
+    if header.height > 0 && declared_state_root != exec_res.state_root {
+        log::error!(
+            "[CONSENSUS-SECURITY] 🚨 Khối #{} sai lệch StateRoot! Khai báo: {}, Thực tế tại Node: {}",
+            header.height,
+            hex::encode(&declared_state_root),
+            hex::encode(&exec_res.state_root)
+        );
+        return ProcessNewBlockResponse {
+            status: 1,
+            error_msg: format!("LỆCH STATE ROOT! Khai báo: {}, Thực tế: {}", hex::encode(&declared_state_root), hex::encode(&exec_res.state_root)),
+        };
+    }
+
     // [VANGUARD-FIX] Tính trọng lượng tích lũy tự tính (Self-computed weight)
     let mut parent_weight = U256::from(0);
     if header.height > 0 {
@@ -947,6 +962,13 @@ pub fn execute_block_internal(
         } else {
             if tx.amount == 0 {
                 return Err(format!("Regular transaction (Index > 0) must have amount > 0 at TX #{}", idx));
+            }
+            // [VANGUARD-CONSENSUS-SECURITY] Cưỡng chế Chain ID và Version theo chuẩn Đồng thuận Toàn Mạng
+            if tx.chain_id != 25062025 {
+                return Err(format!("Invalid Chain ID ({}) at TX #{}: Mainnet yêu cầu 25062025", tx.chain_id, idx));
+            }
+            if tx.version != 1 {
+                return Err(format!("Invalid Transaction Version ({}) at TX #{}: Yêu cầu Version 1", tx.version, idx));
             }
         }
 
@@ -1752,7 +1774,8 @@ pub fn verify_pow(
     difficulty: Vec<u8>,
     height: u64,
 ) -> BlockVerificationResult {
-    // [VANGUARD-BYPASS] Hỗ trợ kiểm thử an toàn nội bộ (Mạng công khai không bị ảnh hưởng vì yêu cầu biến môi trường cục bộ)
+    // [VANGUARD-BYPASS] Chỉ cho phép kích hoạt trong môi trường kiểm thử Unit Test / test-bypass
+    #[cfg(any(test, feature = "test-bypass"))]
     if std::env::var("YONA_BYPASS_POW_SECURE_KEY").ok().as_deref() == Some("2026-07-30_REORG_UNIT_TEST_BYPASS") {
         return BlockVerificationResult::Success;
     }

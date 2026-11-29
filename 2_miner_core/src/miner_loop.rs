@@ -44,7 +44,7 @@ impl MiningTask {
             self.height,
             &self.parent_hash,
             now,
-            &self.miner_address,
+            &self.tx_root,
             &self.difficulty,
         );
         let header_hash = btc_genz_scl::crypto_primitives::calculate_blake3_hash(header_buf.to_vec(), self.height);

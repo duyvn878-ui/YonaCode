@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"testing"
 
+	node_p2p "btc_genz/5_node_p2p"
 	pb_block "btc_genz/proto"
 
 	"google.golang.org/protobuf/proto"
@@ -42,10 +43,14 @@ func (m *MockBridge) CalculateBlockRewardBtcZ(height uint64) uint64 {
 }
 
 func TestProcessBlockPayout(t *testing.T) {
-	// Khởi tạo MiningPool giả lập
-	poolAddr := "0x680303fe459c4622e35c279347755db9b1139776fab81f83d8eaa141fa080146"
-	poolKey := "b9eb2ced135bf21e54f8ee53373477435ccfb297b892778976e65c4267291fc0"
-	
+	// Khởi tạo MiningPool giả lập với cặp khóa sinh ngẫu nhiên an toàn trong bộ nhớ
+	pubKey, privKey, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("Không thể khởi tạo cặp khóa test: %v", err)
+	}
+	poolAddr := "0x" + hex.EncodeToString(pubKey)
+	poolKey := hex.EncodeToString(privKey)
+
 	// Tạo thư mục tạm để lưu stats
 	p := NewMiningPool(poolAddr, poolKey, 0.01, 100, t.TempDir())
 
@@ -105,6 +110,17 @@ func TestProcessBlockPayout(t *testing.T) {
 	var totalDistributedAmount uint64
 
 	for _, tx := range generatedTxs {
+		// Xác minh chữ ký Ed25519 và các trường đồng thuận chuẩn
+		if !node_p2p.VerifySignatureNative(tx) {
+			t.Errorf("Chữ ký giao dịch payout không hợp lệ theo chuẩn Ed25519 Native!")
+		}
+		if tx.ChainId != 25062025 {
+			t.Errorf("Sai ChainId: kỳ vọng 25062025, thực tế %d", tx.ChainId)
+		}
+		if len(tx.RecentBlockHash) != 32 {
+			t.Errorf("Thiếu RecentBlockHash (độ dài %d)", len(tx.RecentBlockHash))
+		}
+
 		// Số tiền thực tế chuyển cho thợ đào + phí giao dịch (250) phải khớp với phần phân bổ
 		actualWorkerReward := tx.Amount + tx.Fee
 		totalDistributedAmount += actualWorkerReward

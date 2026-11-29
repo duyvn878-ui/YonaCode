@@ -1004,6 +1004,39 @@ impl SclService for MySclService {
                     // Tính toán tx_hash (signing_hash)
                     let tx_signing_hash = calculate_signing_hash(&tx);
 
+                    // [VANGUARD-CONSENSUS] Kiểm tra quy tắc đồng thuận nền tảng
+                    if tx.chain_id != 25062025 {
+                        return Err((
+                            tx_signing_hash.to_vec(),
+                            109,
+                            format!("Sai Chain ID ({}): Yêu cầu Mainnet 25062025", tx.chain_id),
+                        ));
+                    }
+
+                    if tx.version != 1 {
+                        return Err((
+                            tx_signing_hash.to_vec(),
+                            110,
+                            format!("Sai Version ({}): Yêu cầu Version 1", tx.version),
+                        ));
+                    }
+
+                    if tx.amount == 0 {
+                        return Err((
+                            tx_signing_hash.to_vec(),
+                            112,
+                            "Số tiền giao dịch phải lớn hơn 0".to_string(),
+                        ));
+                    }
+
+                    if !btc_genz_scl::fee_logic::is_valid_fee(tx.fee) {
+                        return Err((
+                            tx_signing_hash.to_vec(),
+                            111,
+                            format!("Mức phí giao dịch {} VNT không thuộc 3 tầng quy định (250/500/1000)", tx.fee),
+                        ));
+                    }
+
                     let sender_bytes = match &tx.sender {
                         Some(s) if s.value.len() == 32 => {
                             let mut arr = [0u8; 32];
@@ -1015,6 +1048,21 @@ impl SclService for MySclService {
                                 tx_signing_hash.to_vec(),
                                 102,
                                 "Địa chỉ người gửi thiếu hoặc sai định dạng (yêu cầu 32 bytes)".to_string(),
+                            ));
+                        }
+                    };
+
+                    let _receiver_bytes = match &tx.receiver {
+                        Some(r) if r.value.len() == 32 => {
+                            let mut arr = [0u8; 32];
+                            arr.copy_from_slice(&r.value);
+                            arr
+                        }
+                        _ => {
+                            return Err((
+                                tx_signing_hash.to_vec(),
+                                113,
+                                "Địa chỉ người nhận thiếu hoặc sai định dạng (yêu cầu 32 bytes)".to_string(),
                             ));
                         }
                     };

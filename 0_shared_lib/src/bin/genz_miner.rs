@@ -190,6 +190,8 @@ fn mining_worker_thread(state: Arc<Mutex<MiningState>>, num_threads: usize) {
     let mut current_session_id = 0;
     let mut cursor = 0u64;
     let mut midstate_hasher = None;
+    let mut current_header_hash = [0u8; 32];
+    let mut current_height = 0u64;
     let mut initial_target = U256::zero();
     let mut initial_target_u64_last = 0u64;
     let mut header = None;
@@ -261,6 +263,7 @@ fn mining_worker_thread(state: Arc<Mutex<MiningState>>, num_threads: usize) {
             initial_target = difficulty_to_target(initial_difficulty);
             initial_target_u64_last = initial_target.0[3];
 
+            current_height = t_header.height;
             let header_buf = pack_header_v112(
                 t_header.height,
                 &t_header.parent_hash.as_ref().map(|h| h.value.clone()).unwrap_or_default(),
@@ -269,6 +272,7 @@ fn mining_worker_thread(state: Arc<Mutex<MiningState>>, num_threads: usize) {
                 &t_header.difficulty,
             );
             let header_hash = calculate_blake3_hash(header_buf.to_vec(), t_header.height);
+            current_header_hash = header_hash;
 
             let base_hasher = blake3::Hasher::new_derive_key(GENZ_POW_CONTEXT);
             let mut hasher = base_hasher.clone();
@@ -286,27 +290,48 @@ fn mining_worker_thread(state: Arc<Mutex<MiningState>>, num_threads: usize) {
             continue;
         };
 
-        // 3. Thực hiện băm một lô nonces
+        // 3. Thực hiện băm một lô nonces (Hỗ trợ Hardfork #38500 YonaHash)
         let batch_size = 5_000_000;
         let start_time = Instant::now();
 
-        let found_nonce = rayon_pool.install(|| {
-            (0..batch_size).into_par_iter().find_map_any(|i| {
-                let nonce_to_test = cursor + i as u64;
-                let mut h = hasher.clone();
-                h.update(&nonce_to_test.to_le_bytes());
-                let hash_result: [u8; 32] = h.finalize().into();
+        let found_nonce = if current_height >= 38500 {
+            rayon_pool.install(|| {
+                (0..batch_size).into_par_iter().find_map_any(|i| {
+                    let nonce_to_test = cursor + i as u64;
+                    let mut material = [0u8; 40];
+                    material[0..32].copy_from_slice(&current_header_hash);
+                    material[32..40].copy_from_slice(&nonce_to_test.to_le_bytes());
+                    let hash_result = btc_genz_scl::crypto_primitives::yona_hash(&material);
 
-                let h_last = u64::from_le_bytes(hash_result[24..32].try_into().unwrap());
-                if h_last <= initial_target_u64_last {
-                    let hash_u256 = U256::from_little_endian(&hash_result);
-                    if hash_u256 < initial_target {
-                        return Some((nonce_to_test, hash_result.to_vec()));
+                    let h_last = u64::from_le_bytes(hash_result[24..32].try_into().unwrap());
+                    if h_last <= initial_target_u64_last {
+                        let hash_u256 = U256::from_little_endian(&hash_result);
+                        if hash_u256 < initial_target {
+                            return Some((nonce_to_test, hash_result.to_vec()));
+                        }
                     }
-                }
-                None
+                    None
+                })
             })
-        });
+        } else {
+            rayon_pool.install(|| {
+                (0..batch_size).into_par_iter().find_map_any(|i| {
+                    let nonce_to_test = cursor + i as u64;
+                    let mut h = hasher.clone();
+                    h.update(&nonce_to_test.to_le_bytes());
+                    let hash_result: [u8; 32] = h.finalize().into();
+
+                    let h_last = u64::from_le_bytes(hash_result[24..32].try_into().unwrap());
+                    if h_last <= initial_target_u64_last {
+                        let hash_u256 = U256::from_little_endian(&hash_result);
+                        if hash_u256 < initial_target {
+                            return Some((nonce_to_test, hash_result.to_vec()));
+                        }
+                    }
+                    None
+                })
+            })
+        };
 
         cursor += batch_size as u64;
         hashes_in_period += batch_size as u64;

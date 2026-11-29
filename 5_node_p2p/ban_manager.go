@@ -149,9 +149,7 @@ func (bm *BanManager) IsAllStaticOffline() bool {
 	return atomic.LoadInt32(&bm.allStaticOffline) == 1
 }
 
-func (bm *BanManager) IsStaticPeerID(id peer.ID) bool {
-	bm.mu.RLock()
-	defer bm.mu.RUnlock()
+func (bm *BanManager) isStaticPeerIDLocked(id peer.ID) bool {
 	idStr := id.String()
 	for _, p := range bm.staticPeers {
 		if p.ID == idStr {
@@ -159,6 +157,12 @@ func (bm *BanManager) IsStaticPeerID(id peer.ID) bool {
 		}
 	}
 	return false
+}
+
+func (bm *BanManager) IsStaticPeerID(id peer.ID) bool {
+	bm.mu.RLock()
+	defer bm.mu.RUnlock()
+	return bm.isStaticPeerIDLocked(id)
 }
 
 func (bm *BanManager) isStaticIP(ip string) bool {
@@ -211,10 +215,7 @@ func (bm *BanManager) BanIP(ip string, duration time.Duration) {
 	log.Printf("[SECURITY-SHIELD] 🛑 BAN IP: %s | Thời gian cấm: %v", ip, duration)
 }
 
-// IsBanned kiểm tra xem IP có đang bị cấm hay không
-func (bm *BanManager) IsBanned(ip string) bool {
-	bm.mu.RLock()
-	defer bm.mu.RUnlock()
+func (bm *BanManager) isBannedLocked(ip string) bool {
 	expiry, found := bm.bannedIPs[ip]
 	if !found {
 		return false
@@ -223,6 +224,13 @@ func (bm *BanManager) IsBanned(ip string) bool {
 		return false
 	}
 	return true
+}
+
+// IsBanned kiểm tra xem IP có đang bị cấm hay không
+func (bm *BanManager) IsBanned(ip string) bool {
+	bm.mu.RLock()
+	defer bm.mu.RUnlock()
+	return bm.isBannedLocked(ip)
 }
 
 // BanPeer đưa một Peer ID vào danh sách đen để chặn đứng các kết nối từ Peer đó (đặc biệt hữu ích trên localhost).
@@ -239,11 +247,7 @@ func (bm *BanManager) BanPeer(id peer.ID, duration time.Duration) {
 	log.Printf("[SECURITY-SHIELD] 🛑 BAN PEER ID: %s | Thời gian cấm: %v | [NGUYÊN LÝ TỪ CHỐI TĨNH LẶNG]", id.String(), duration)
 }
 
-// IsPeerBanned kiểm tra xem Peer ID có đang bị cấm hay không.
-func (bm *BanManager) IsPeerBanned(id peer.ID) bool {
-	bm.mu.RLock()
-	defer bm.mu.RUnlock()
-
+func (bm *BanManager) isPeerBannedLocked(id peer.ID) bool {
 	expiry, found := bm.bannedPeers[id]
 	if !found {
 		return false
@@ -254,19 +258,40 @@ func (bm *BanManager) IsPeerBanned(id peer.ID) bool {
 	return true
 }
 
+// IsPeerBanned kiểm tra xem Peer ID có đang bị cấm hay không.
+func (bm *BanManager) IsPeerBanned(id peer.ID) bool {
+	bm.mu.RLock()
+	defer bm.mu.RUnlock()
+	return bm.isPeerBannedLocked(id)
+}
+
+func (bm *BanManager) isAddrBannedLocked(addr multiaddr.Multiaddr) bool {
+	ip, err := manet.ToIP(addr)
+	if err != nil {
+		return false
+	}
+	return bm.isBannedLocked(ip.String())
+}
+
+func (bm *BanManager) isAddrBanned(addr multiaddr.Multiaddr) bool {
+	bm.mu.RLock()
+	defer bm.mu.RUnlock()
+	return bm.isAddrBannedLocked(addr)
+}
+
 // --- Triển khai libp2p connmgr.ConnectionGater ---
 
 func (bm *BanManager) InterceptAddrDial(id peer.ID, addr multiaddr.Multiaddr) bool {
 	bm.mu.RLock()
 	defer bm.mu.RUnlock()
 
-	if bm.IsPeerBanned(id) || bm.isAddrBanned(addr) {
+	if bm.isPeerBannedLocked(id) || bm.isAddrBannedLocked(addr) {
 		return false
 	}
 
 	// Chế độ 3: Cách ly Tuyệt đối (Strict Isolation)
 	if bm.isolationMode == 3 {
-		return bm.IsStaticPeerID(id)
+		return bm.isStaticPeerIDLocked(id)
 	}
 
 	return true
@@ -276,13 +301,13 @@ func (bm *BanManager) InterceptPeerDial(p peer.ID) bool {
 	bm.mu.RLock()
 	defer bm.mu.RUnlock()
 
-	if bm.IsPeerBanned(p) {
+	if bm.isPeerBannedLocked(p) {
 		return false
 	}
 
 	// Chế độ 3: Cách ly Tuyệt đối (Strict Isolation)
 	if bm.isolationMode == 3 {
-		return bm.IsStaticPeerID(p)
+		return bm.isStaticPeerIDLocked(p)
 	}
 
 	return true
@@ -292,7 +317,7 @@ func (bm *BanManager) InterceptAccept(conn network.ConnMultiaddrs) bool {
 	bm.mu.RLock()
 	defer bm.mu.RUnlock()
 
-	if bm.isAddrBanned(conn.RemoteMultiaddr()) {
+	if bm.isAddrBannedLocked(conn.RemoteMultiaddr()) {
 		return false
 	}
 
@@ -312,7 +337,7 @@ func (bm *BanManager) InterceptSecured(dir network.Direction, id peer.ID, conn n
 	bm.mu.RLock()
 	defer bm.mu.RUnlock()
 
-	if bm.IsPeerBanned(id) || bm.isAddrBanned(conn.RemoteMultiaddr()) {
+	if bm.isPeerBannedLocked(id) || bm.isAddrBannedLocked(conn.RemoteMultiaddr()) {
 		return false
 	}
 
@@ -322,7 +347,7 @@ func (bm *BanManager) InterceptSecured(dir network.Direction, id peer.ID, conn n
 		if err != nil {
 			return false
 		}
-		return bm.IsStaticPeerID(id) && bm.isStaticIP(ip.String())
+		return bm.isStaticPeerIDLocked(id) && bm.isStaticIP(ip.String())
 	}
 
 	return true
@@ -330,17 +355,6 @@ func (bm *BanManager) InterceptSecured(dir network.Direction, id peer.ID, conn n
 
 func (bm *BanManager) InterceptUpgraded(conn network.Conn) (bool, control.DisconnectReason) {
 	return true, 0
-}
-
-func (bm *BanManager) isAddrBanned(addr multiaddr.Multiaddr) bool {
-	ip, err := manet.ToIP(addr)
-	if err != nil {
-		return false
-	}
-	if bm.IsBanned(ip.String()) {
-		return true
-	}
-	return false
 }
 
 // [SOCIAL-CONSENSUS] Lệnh ân xá toàn diện: Xóa sạch toàn bộ sổ đen IP và PeerID.

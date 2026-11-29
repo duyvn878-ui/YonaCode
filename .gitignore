@@ -31,3 +31,16 @@ build_win_only.bat
 /8_miner_gpu/build/
 /8_miner_gpu/build_linux/
 /android-sdk-local/
+
+# Ignore standalone compiled binaries and arch folders
+/YonaCode
+/cli_yona_code
+/genz_miner
+/scl_server
+/yona_gpu_miner
+/arm64/
+/x64/
+/11_light_mining/vps_server/vps_server
+/11_light_mining/vps_server/vps_server_linux
+/11_light_mining/yona_light_miner_cli
+/11_light_mining/yona_light_miner_linux

@@ -138,17 +138,7 @@ func (p *MiningPool) loadShares() {
 func (p *MiningPool) SaveShares() {
 	p.Mu.Lock()
 	defer p.Mu.Unlock()
-
-	filePath := filepath.Join(p.DbPath, "pool_shares.json")
-	os.MkdirAll(p.DbPath, 0755)
-	file, err := os.Create(filePath)
-	if err != nil {
-		log.Printf("[POOL] ⚠️ Không thể lưu trữ pool_shares: %v", err)
-		return
-	}
-	defer file.Close()
-
-	json.NewEncoder(file).Encode(p.Workers)
+	p.saveSharesLocked()
 }
 
 func (p *MiningPool) GetWorkerDifficulty(workerAddr string) uint64 {
@@ -251,7 +241,7 @@ func (p *MiningPool) ResetShares() {
 			w.Shares = 0
 		}
 	}
-	p.SaveShares()
+	p.saveSharesLocked()
 }
 
 func (p *MiningPool) VerifyShare(headerHash []byte, nonce uint64, difficulty []byte, height uint64, workerDiff uint64) (isPoolShare bool, isNetworkBlock bool) {

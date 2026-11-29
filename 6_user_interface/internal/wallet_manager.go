@@ -156,15 +156,46 @@ func (wm *WalletManager) decryptV2(hexData, hexSalt, password string) ([]byte, e
 
 
 
+func validateWalletAddress(address string) (string, error) {
+	clean := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(address), "0x"))
+	if len(clean) != 64 {
+		return "", fmt.Errorf("Địa chỉ ví không hợp lệ: độ dài phải đúng 64 ký tự hex")
+	}
+	if _, err := hex.DecodeString(clean); err != nil {
+		return "", fmt.Errorf("Địa chỉ ví không hợp lệ: chứa ký tự không phải hex")
+	}
+	return clean, nil
+}
+
+func (wm *WalletManager) getWalletPath(address string) (string, error) {
+	clean, err := validateWalletAddress(address)
+	if err != nil {
+		return "", err
+	}
+	dataDirClean := filepath.Clean(wm.DataDir)
+	path := filepath.Clean(filepath.Join(dataDirClean, clean+".json"))
+	rel, err := filepath.Rel(dataDirClean, path)
+	if err != nil || strings.HasPrefix(rel, "..") || rel == "." {
+		return "", fmt.Errorf("Truy cập đường dẫn ví không hợp lệ (Path Traversal)")
+	}
+	return path, nil
+}
+
 func (wm *WalletManager) saveWallet(w Wallet) error {
+	path, err := wm.getWalletPath(w.Address)
+	if err != nil {
+		return err
+	}
 	os.MkdirAll(wm.DataDir, 0700)
-	path := filepath.Join(wm.DataDir, w.Address+".json")
 	data, _ := json.MarshalIndent(w, "", "  ")
 	return os.WriteFile(path, data, 0600)
 }
 
 func (wm *WalletManager) LoadWallet(address string) (Wallet, error) {
-	path := filepath.Join(wm.DataDir, address+".json")
+	path, err := wm.getWalletPath(address)
+	if err != nil {
+		return Wallet{}, err
+	}
 	data, err := os.ReadFile(path)
 	if err != nil { return Wallet{}, err }
 	var w Wallet
@@ -173,9 +204,10 @@ func (wm *WalletManager) LoadWallet(address string) (Wallet, error) {
 }
 
 func (wm *WalletManager) DeleteWallet(address string) error {
-	address = strings.TrimPrefix(address, "0x")
-	address = strings.ToLower(strings.TrimSpace(address))
-	path := filepath.Join(wm.DataDir, address+".json")
+	path, err := wm.getWalletPath(address)
+	if err != nil {
+		return err
+	}
 	if _, err := os.Stat(path); os.IsNotExist(err) {
 		return fmt.Errorf("Ví không tồn tại hoặc đã bị xóa trước đó!")
 	}

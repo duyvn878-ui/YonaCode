@@ -52,8 +52,17 @@ type VPSProxyServer struct {
 }
 
 func NewVPSProxyServer(port int, nodeURL string) *VPSProxyServer {
+	// [SECURITY-TLS] Chỉ bỏ qua xác thực TLS khi chạy nội bộ (localhost / 127.0.0.1)
+	// hoặc khi người vận hành chỉ định rõ ràng cờ biến môi trường YONA_ALLOW_INSECURE_TLS=true
+	insecureTLS := os.Getenv("YONA_ALLOW_INSECURE_TLS") == "true"
+	if strings.Contains(nodeURL, "127.0.0.1") || strings.Contains(nodeURL, "localhost") {
+		insecureTLS = true
+	}
 	tr := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: insecureTLS,
+			MinVersion:         tls.VersionTLS12,
+		},
 	}
 	if strings.Contains(nodeURL, ":9090") {
 		nodeURL = strings.Replace(nodeURL, ":9090", ":8080", 1)

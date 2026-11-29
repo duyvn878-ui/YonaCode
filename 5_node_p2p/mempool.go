@@ -36,6 +36,13 @@ const (
 	FeeStandard = 250  // Phí Tiêu chuẩn (VNT)
 )
 
+// normalizeAddr chuẩn hóa địa chỉ ví thành chữ thường và loại bỏ tiền tố "0x" nếu có.
+// Tại sao: Đảm bảo tính nhất quán 100% giữa các khóa map trong Mempool (txBySender, pendingSpend, projectedNonce)
+// và các lệnh gọi từ RPC, CLI, P2P vốn có thể truyền địa chỉ có hoặc không có tiền tố "0x".
+func normalizeAddr(s string) string {
+	return strings.ToLower(strings.TrimPrefix(strings.TrimSpace(s), "0x"))
+}
+
 type mempoolOpType int
 const (
 	opAdd mempoolOpType = iota
@@ -325,14 +332,15 @@ type PendingTxInfo struct {
 func (m *Mempool) GetPendingSpend(senderHex string) uint64 {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	cacheKey := senderHex + "_0"
+	cacheKey := normalizeAddr(senderHex) + "_0"
 	return m.pendingSpend[cacheKey]
 }
 
 // getNextNonceLocked tính toán nonce tuần tự tiếp theo không có khoảng trống
 func (m *Mempool) getNextNonceLocked(senderHex string, currentNonce uint64) uint64 {
+	norm := normalizeAddr(senderHex)
 	pNonce := currentNonce
-	if txs, ok := m.txBySender[senderHex]; ok && len(txs) > 0 {
+	if txs, ok := m.txBySender[norm]; ok && len(txs) > 0 {
 		expected := currentNonce
 		for _, tx := range txs {
 			if tx.nonce < currentNonce {
@@ -358,12 +366,13 @@ func (m *Mempool) GetNextNonce(senderHex string, currentNonce uint64) uint64 {
 func (m *Mempool) GetAndReserveNonces(senderHex string, currentNonce uint64, count uint64) uint64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	nextNonce := m.getNextNonceLocked(senderHex, currentNonce)
-	pNonce, exists := m.projectedNonce[senderHex]
+	norm := normalizeAddr(senderHex)
+	nextNonce := m.getNextNonceLocked(norm, currentNonce)
+	pNonce, exists := m.projectedNonce[norm]
 	if exists && pNonce > nextNonce {
 		nextNonce = pNonce
 	}
-	m.projectedNonce[senderHex] = nextNonce + count
+	m.projectedNonce[norm] = nextNonce + count
 	return nextNonce
 }
 
@@ -633,6 +642,7 @@ func (m *Mempool) removeTransactionsLocked(txHashes []string) {
 
 		senderHex, existsSender := m.txSender[hash]
 		if existsSender {
+			senderHex = normalizeAddr(senderHex)
 			affectedSenders[senderHex] = true
 			
 			// Lấy thông tin chi tiết của transaction từ cache txItems trực tiếp với độ phức tạp O(1)
@@ -658,7 +668,7 @@ func (m *Mempool) removeTransactionsLocked(txHashes []string) {
 			// Fallback slow path trong trường hợp không tìm thấy cache txSender (ví dụ khi khởi động lại node)
 			var tx pb_tx.Transaction
 			if err := proto.Unmarshal(data, &tx); err == nil {
-				senderHex = hex.EncodeToString(tx.Sender.Value)
+				senderHex = normalizeAddr(hex.EncodeToString(tx.Sender.Value))
 				affectedSenders[senderHex] = true
 				txAmounts[hash] = tx.Amount
 				txFees[hash] = tx.Fee
@@ -711,6 +721,7 @@ func (m *Mempool) removeTransactionsLocked(txHashes []string) {
 				senderHex = hex.EncodeToString(tx.Sender.Value)
 			}
 		}
+		senderHex = normalizeAddr(senderHex)
 
 		if hasItemMap[hash] && senderHex != "" {
 			cacheKey := senderHex + "_0"
@@ -722,7 +733,12 @@ func (m *Mempool) removeTransactionsLocked(txHashes []string) {
 			}
 		}
 
-		m.totalBytes -= uint64(len(data))
+		dataLen := uint64(len(data))
+		if m.totalBytes >= dataLen {
+			m.totalBytes -= dataLen
+		} else {
+			m.totalBytes = 0
+		}
 		delete(m.pendingTxs, hash)
 		delete(m.txItems, hash)
 		delete(m.txTimestamp, hash)
@@ -1056,10 +1072,11 @@ func (m *Mempool) RemoveStaleNonceTxsBatch(senders []string, nonces []uint64) in
 	totalRemoved := 0
 	var allStaleTxHashes []string
 
-	for idx, senderHex := range senders {
+	for idx, rawSender := range senders {
 		if idx >= len(nonces) {
 			break
 		}
+		senderHex := normalizeAddr(rawSender)
 		currentNonce := nonces[idx]
 		senderTxs := m.txBySender[senderHex]
 		if len(senderTxs) == 0 {
@@ -1122,6 +1139,20 @@ func (m *Mempool) RemoveStaleNonceTxsBatch(senders []string, nonces []uint64) in
 					}
 				}
 			}
+
+			// [VÁ LỖI RÒ RỈ BỘ NHỚ] Khấu trừ totalBytes an toàn trước khi xóa tx khỏi pendingTxs
+			// Tại sao: Nếu không trừ totalBytes ở đây, mỗi khối commit sẽ xóa các tx stale khỏi pendingTxs
+			// nhưng totalBytes vẫn giữ nguyên hoặc tăng lũy kế, dẫn đến Mempool luôn ngộ nhận bị đầy (>150MB)
+			// và kích hoạt vòng lặp giải phóng dung lượng (Capacity Eviction) liên tục gây nghẽn CPU.
+			if txData, ok := m.pendingTxs[txHash]; ok {
+				dataLen := uint64(len(txData))
+				if m.totalBytes >= dataLen {
+					m.totalBytes -= dataLen
+				} else {
+					m.totalBytes = 0
+				}
+			}
+
 			delete(m.pendingTxs, txHash)
 			delete(m.txItems, txHash)
 			delete(m.txTimestamp, txHash)
@@ -1169,7 +1200,7 @@ func (m *Mempool) RemoveStaleNonceTxsBatch(senders []string, nonces []uint64) in
 func (m *Mempool) ClearProjectedNonce(senderHex string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.projectedNonce, senderHex)
+	delete(m.projectedNonce, normalizeAddr(senderHex))
 }
 
 // getSenderNoncesBatch lấy Nonce hàng loạt cho danh sách địa chỉ gửi để tránh bão gRPC.
@@ -1180,7 +1211,7 @@ func (m *Mempool) ClearProjectedNonce(senderHex string) {
 func (m *Mempool) getSenderNoncesBatch(senders []string) map[string]uint64 {
 	senderNonces := make(map[string]uint64)
 	for _, sender := range senders {
-		senderNonces[sender] = 0 // Khởi tạo mặc định
+		senderNonces[normalizeAddr(sender)] = 0 // Khởi tạo mặc định
 	}
 	if len(senders) == 0 {
 		return senderNonces
@@ -1189,11 +1220,12 @@ func (m *Mempool) getSenderNoncesBatch(senders []string) map[string]uint64 {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for _, sender := range senders {
-		txs := m.txBySender[sender]
+		norm := normalizeAddr(sender)
+		txs := m.txBySender[norm]
 		if len(txs) > 0 {
-			senderNonces[sender] = txs[0].nonce
+			senderNonces[norm] = txs[0].nonce
 		} else {
-			senderNonces[sender] = m.projectedNonce[sender]
+			senderNonces[norm] = m.projectedNonce[norm]
 		}
 	}
 	return senderNonces
@@ -1202,6 +1234,7 @@ func (m *Mempool) getSenderNoncesBatch(senders []string) map[string]uint64 {
 // addValidatedTxLocked nạp trực tiếp một giao dịch đã được Rust Core xác thực vào Mempool Go mà không giải phóng dung lượng ngay.
 // Yêu cầu phải giữ Lock của mempool trước khi gọi.
 func (m *Mempool) addValidatedTxLocked(txHash string, txData []byte, senderHex string, tx *pb_tx.Transaction, creationFee uint64) bool {
+	senderHex = normalizeAddr(senderHex)
 	if _, ok := m.pendingTxs[txHash]; ok {
 		return true
 	}
@@ -1256,7 +1289,11 @@ func (m *Mempool) addValidatedTxLocked(txHash string, txData []byte, senderHex s
 	select {
 	case m.persistChan <- mempoolPersistOp{opType: opAdd, txHash: hBytes, txRaw: txData}:
 	default:
-		log.Printf("[MEMPOOL-PERSIST] 🚨 Kênh persistChan đầy! Bỏ qua ghi đĩa cho giao dịch %s", txHash[:12])
+		tag := txHash
+		if len(tag) > 12 {
+			tag = tag[:12]
+		}
+		log.Printf("[MEMPOOL-PERSIST] 🚨 Kênh persistChan đầy! Bỏ qua ghi đĩa cho giao dịch %s", tag)
 	}
 
 	return true
@@ -1498,7 +1535,7 @@ func (m *Mempool) processBusBatch(batch [][]byte) {
 	m.mu.RLock()
 	for _, item := range items {
 		if item.tx != nil && item.tx.Sender != nil {
-			senderHex := "0x" + strings.TrimPrefix(strings.ToLower(hex.EncodeToString(item.tx.Sender.Value)), "0x")
+			senderHex := normalizeAddr(hex.EncodeToString(item.tx.Sender.Value))
 			if pendingTxs, ok := m.txBySender[senderHex]; ok {
 				for _, pTx := range pendingTxs {
 					// Chỉ thêm nếu chưa có trong batch
@@ -1527,7 +1564,7 @@ func (m *Mempool) processBusBatch(batch [][]byte) {
 		if item.tx == nil || item.tx.Sender == nil {
 			continue
 		}
-		senderHex := "0x" + strings.TrimPrefix(strings.ToLower(hex.EncodeToString(item.tx.Sender.Value)), "0x")
+		senderHex := normalizeAddr(hex.EncodeToString(item.tx.Sender.Value))
 		if _, ok := ledgerNonces[senderHex]; !ok {
 			var currentNonce uint64
 			if m.bridge != nil {
@@ -1544,7 +1581,7 @@ func (m *Mempool) processBusBatch(batch [][]byte) {
 		if item.tx == nil || item.tx.Sender == nil {
 			continue
 		}
-		senderHex := "0x" + strings.TrimPrefix(strings.ToLower(hex.EncodeToString(item.tx.Sender.Value)), "0x")
+		senderHex := normalizeAddr(hex.EncodeToString(item.tx.Sender.Value))
 		ledgerNonce := ledgerNonces[senderHex]
 		if item.tx.Nonce < ledgerNonce {
 			txHash := GetSigningHashNative(item.tx)
@@ -1705,7 +1742,7 @@ func (m *Mempool) processBusBatch(batch [][]byte) {
 			continue
 		}
 
-		senderHex := "0x" + strings.TrimPrefix(strings.ToLower(hex.EncodeToString(info.tx.Sender.Value)), "0x")
+		senderHex := normalizeAddr(hex.EncodeToString(info.tx.Sender.Value))
 
 		if !tempInfos[i].isValid {
 			// Chỉ in log lỗi 1 lần duy nhất cho mỗi sender để tránh bão log
@@ -1746,7 +1783,7 @@ func (m *Mempool) processBusBatch(batch [][]byte) {
 			continue
 		}
 
-		senderHex := hex.EncodeToString(info.tx.Sender.Value)
+		senderHex := normalizeAddr(hex.EncodeToString(info.tx.Sender.Value))
 		if !tempInfos[i].isValid {
 			if !clearedSenders[senderHex] {
 				m.ClearProjectedNonce(senderHex)

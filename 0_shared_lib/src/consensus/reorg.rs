@@ -127,7 +127,8 @@ pub fn process_chain(req: SyncChainRequest, is_syncing: bool, deadline: u64) -> 
                 let tx_signing_hash = crate::crypto_primitives::calculate_signing_hash(tx);
 
                 if !crate::crypto_primitives::verify_ed25519_signature(&s_addr, &tx_signing_hash, &sig_bytes) {
-                    return Err(format!("Invalid signature in transaction #{} at block height {}", idx, b.header.as_ref().unwrap().height));
+                    let block_h = b.header.as_ref().map(|h| h.height).unwrap_or(0);
+                    return Err(format!("Invalid signature in transaction #{} at block height {}", idx, block_h));
                 }
                 Ok(())
             }).collect();
@@ -192,7 +193,13 @@ pub fn process_chain(req: SyncChainRequest, is_syncing: bool, deadline: u64) -> 
             };
         }
 
-        let stored_raw = stored_parent_header_raw.unwrap();
+        let stored_raw = match stored_parent_header_raw {
+            Some(r) => r,
+            None => {
+                log::error!("[REORG-FATAL] ❌ Không tìm thấy Header tại điểm rẽ nhánh trong DB!");
+                return SyncChainResponse { status: 4, error_msg: "Local DB corrupted: Missing parent header in DB at fork point".into(), ..Default::default() };
+            }
+        };
         if stored_raw.is_empty() || stored_raw.iter().all(|&b| b == 0) {
             log::error!("[REORG-FATAL] ❌ Dữ liệu Header tại điểm rẽ nhánh rỗng hoặc toàn số 0!");
             return SyncChainResponse { status: 4, error_msg: "Local DB corrupted: Empty/Zero header in DB at fork point".into(), ..Default::default() };
@@ -484,10 +491,12 @@ pub fn process_chain(req: SyncChainRequest, is_syncing: bool, deadline: u64) -> 
                 if let Some(raw) = mgr.get_block_raw_by_height(h) {
                     if let Ok(b) = Block::decode(&raw[..]) {
                         if let Some(hdr) = b.header.as_ref() {
+                            let parent_hash_val = hdr.parent_hash.as_ref().map(|p| p.value.as_slice()).unwrap_or(&[0u8; 32]);
+                            let tx_root_val = hdr.tx_root.as_ref().map(|r| r.value.as_slice()).unwrap_or(&[0u8; 32]);
                             let header_hash = crate::crypto_primitives::calculate_blake3_hash(
                                 crate::genz_pow::pack_header_v112(
-                                    hdr.height, &hdr.parent_hash.as_ref().unwrap().value, hdr.timestamp, 
-                                    &hdr.tx_root.as_ref().unwrap().value, &hdr.difficulty
+                                    hdr.height, parent_hash_val, hdr.timestamp, 
+                                    tx_root_val, &hdr.difficulty
                                 ).to_vec(), 
                                 hdr.height
                             );
@@ -602,14 +611,23 @@ pub fn process_chain(req: SyncChainRequest, is_syncing: bool, deadline: u64) -> 
             fail_msg = "ProcessChain timeout reached (gRPC Deadline)".to_string();
             break;
         }
-        let h = b.header.as_ref().unwrap();
+        let h = match b.header.as_ref() {
+            Some(hdr) => hdr,
+            None => {
+                success_all = false;
+                fail_msg = "Khối không có Header trong chuỗi Reorg".to_string();
+                break;
+            }
+        };
         let body_raw = b.body.as_ref().map(|body| body.encode_to_vec()).unwrap_or_default();
         let miner_addr = h.miner_address.as_ref().map(|a| a.value.clone()).unwrap_or_default();
         let parent_h = h.parent_hash.as_ref().map(|ph| ph.value.clone()).unwrap_or_default();
+        let parent_val = h.parent_hash.as_ref().map(|p| p.value.as_slice()).unwrap_or(&[0u8; 32]);
+        let tx_root_val = h.tx_root.as_ref().map(|r| r.value.as_slice()).unwrap_or(&[0u8; 32]);
         
         // --- THỰC THI VÀ CHỐT SỔ NGUYÊN TỬ (NUCLEAR SHIELD) ---
         // [ULTRA-LIGHT-SYNC] Kiểm tra xem có cần thực thi đầy đủ (Heavy) hay chỉ thẩm định PoW (Light)
-        let has_body = b.body.is_some() && !b.body.as_ref().unwrap().transactions.is_empty();
+        let has_body = b.body.as_ref().map(|body| !body.transactions.is_empty()).unwrap_or(false);
         
         // [VANGUARD-FIX] Chấp nhận Header-Only dưới mốc Finality hoặc mốc Purge (oldest_height) của mạng
         let oldest_h = mgr.get_oldest_height();
@@ -618,8 +636,8 @@ pub fn process_chain(req: SyncChainRequest, is_syncing: bool, deadline: u64) -> 
             
             // Tính toán mã băm và trọng số để cập nhật chỉ mục
             let header_raw = crate::genz_pow::pack_header_v112(
-                h.height, &h.parent_hash.as_ref().unwrap().value, h.timestamp, 
-                &h.tx_root.as_ref().unwrap().value, &h.difficulty
+                h.height, parent_val, h.timestamp, 
+                tx_root_val, &h.difficulty
             ).to_vec();
             let header_hash = crate::crypto_primitives::calculate_blake3_hash(header_raw.clone(), h.height);
             let mut h_arr = [0u8; 32];
@@ -675,8 +693,8 @@ pub fn process_chain(req: SyncChainRequest, is_syncing: bool, deadline: u64) -> 
 
                 // A. Đóng gói Header
                 let header_raw = crate::genz_pow::pack_header_v112(
-                    h.height, &h.parent_hash.as_ref().unwrap().value, h.timestamp, 
-                    &h.tx_root.as_ref().unwrap().value, &h.difficulty
+                    h.height, parent_val, h.timestamp, 
+                    tx_root_val, &h.difficulty
                 ).to_vec();
 
                 let header_hash = crate::crypto_primitives::calculate_blake3_hash(header_raw.clone(), h.height);
@@ -729,11 +747,11 @@ pub fn process_chain(req: SyncChainRequest, is_syncing: bool, deadline: u64) -> 
             }
         }
 
-        // Lưu vết giao dịch mới để khử trùng lặp
+        // Lưu vết giao dịch mới để khử trùng lặp (Sử dụng SegWit TxID nhất quán với Bước E)
         if let Some(body) = &b.body {
             for tx in &body.transactions {
                 let tx_raw = tx.encode_to_vec();
-                let tx_h = crate::crypto_primitives::calculate_blake3_hash(tx_raw, 0);
+                let tx_h = crate::calculate_tx_hash(tx_raw, 0);
                 new_chain_tx_hashes.insert(tx_h.to_vec());
             }
         }
@@ -756,10 +774,15 @@ pub fn process_chain(req: SyncChainRequest, is_syncing: bool, deadline: u64) -> 
         let mut old_rolling_weight = fork_point_weight;
         for raw in old_blocks_raw {
             if let Ok(b) = Block::decode(&raw[..]) {
-                let h = b.header.as_ref().unwrap();
+                let h = match b.header.as_ref() {
+                    Some(hdr) => hdr,
+                    None => continue,
+                };
                 let body_raw = b.body.as_ref().map(|body| body.encode_to_vec()).unwrap_or_default();
                 let miner_addr = h.miner_address.as_ref().map(|a| a.value.clone()).unwrap_or_default();
                 let parent_h = h.parent_hash.as_ref().map(|ph| ph.value.clone()).unwrap_or_default();
+                let parent_val = h.parent_hash.as_ref().map(|p| p.value.as_slice()).unwrap_or(&[0u8; 32]);
+                let tx_root_val = h.tx_root.as_ref().map(|r| r.value.as_slice()).unwrap_or(&[0u8; 32]);
                 
                 let exec_res = crate::execute_block_transactions(body_raw, miner_addr, parent_h, h.height, false);
                 if !exec_res.success {
@@ -770,15 +793,20 @@ pub fn process_chain(req: SyncChainRequest, is_syncing: bool, deadline: u64) -> 
                     panic!("RECOVERY FATAL ERROR: Database is corrupted. Please restart node.");
                 }
                 
-                let diff_u256 = U256::from_little_endian(&h.difficulty);
+                let mut diff_padded = [0u8; 32];
+                let d_len = h.difficulty.len().min(32);
+                if d_len > 0 {
+                    diff_padded[..d_len].copy_from_slice(&h.difficulty[..d_len]);
+                }
+                let diff_u256 = U256::from_little_endian(&diff_padded);
                 old_rolling_weight = old_rolling_weight + diff_u256;
                 let mut weight_bytes = [0u8; 32];
                 old_rolling_weight.to_little_endian(&mut weight_bytes);
 
                 let header_hash = crate::crypto_primitives::calculate_blake3_hash(
                     crate::genz_pow::pack_header_v112(
-                        h.height, &h.parent_hash.as_ref().unwrap().value, h.timestamp, 
-                        &h.tx_root.as_ref().unwrap().value, &h.difficulty
+                        h.height, parent_val, h.timestamp, 
+                        tx_root_val, &h.difficulty
                     ).to_vec(), 
                     h.height
                 );
@@ -800,11 +828,16 @@ pub fn process_chain(req: SyncChainRequest, is_syncing: bool, deadline: u64) -> 
 
     // E. CHỐT SỔ (COMMIT) & KHỬ TRÙNG LẶP MEMPOOL
     for (b, _) in &blocks {
-        let h = b.header.as_ref().unwrap();
+        let h = match b.header.as_ref() {
+            Some(hdr) => hdr,
+            None => continue,
+        };
+        let parent_val = h.parent_hash.as_ref().map(|p| p.value.as_slice()).unwrap_or(&[0u8; 32]);
+        let tx_root_val = h.tx_root.as_ref().map(|r| r.value.as_slice()).unwrap_or(&[0u8; 32]);
         let header_hash = crate::crypto_primitives::calculate_blake3_hash(
             crate::genz_pow::pack_header_v112(
-                h.height, &h.parent_hash.as_ref().unwrap().value, h.timestamp, 
-                &h.tx_root.as_ref().unwrap().value, &h.difficulty
+                h.height, parent_val, h.timestamp, 
+                tx_root_val, &h.difficulty
             ).to_vec(), 
             h.height
         );
