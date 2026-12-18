@@ -3134,6 +3134,10 @@ func (s *SyncEngine) verifyBlockSignatures(block *pb_block.Block) bool {
 	// Bỏ qua giao dịch Coinbase ở Index 0 (phát sinh phần thưởng, không có chữ ký người gửi)
 	txs := block.Body.Transactions[1:]
 	numTxs := len(txs)
+	blockHeight := uint64(0)
+	if block.Header != nil {
+		blockHeight = block.Header.Height
+	}
 
 	// Tối ưu hóa: Lấy số lượng nhân CPU thực tế của máy chủ để phân chia công việc tối ưu
 	numCores := runtime.NumCPU()
@@ -3167,6 +3171,13 @@ func (s *SyncEngine) verifyBlockSignatures(block *pb_block.Block) bool {
 			for j := start; j < end; j++ {
 				// [EARLY EXIT] Nếu một Worker khác đã phát hiện chữ ký giả, lập tức dừng lại để tiết kiệm CPU
 				if !isValid.Load() {
+					return
+				}
+
+				// [PQC-HARDFORK-GATE] Từ chối sớm giao dịch PQC V2 nếu khối nằm trước chiều cao kích hoạt Hardfork
+				if txs[j].Version == 2 && !IsPqcActive(blockHeight) {
+					isValid.Store(false)
+					log.Printf("[SECURITY-ALERT] Khối #%d chứa giao dịch PQC V2 trước chiều cao kích hoạt (%d)!", blockHeight, PqcHardforkHeight)
 					return
 				}
 

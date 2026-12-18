@@ -1,12 +1,9 @@
 /**
  * @file UnifiedDashboard.tsx
- * @brief Dashboard Chính V6.3 — Ánh sáng Tối thượng (Fixed VILS)
- * @tính_năng:
- *   - Phục hồi cấu trúc VILS (Vanguard Invariant Layout System).
- *   - Sử dụng các Sector Wrapper chuyên dụng (.dashboard-sector).
+ * @brief Bố cục Bento Grid chính cho Full Node YonaCode Tactical Matrix V2.0
  */
 
-import type { NodeStatus, MinerStatus, BlockHeader, Transaction } from '../../api';
+import type { NodeStatus, MinerStatus, BlockHeader, Transaction, WalletKeyType, LocalWalletInfo } from '../../api';
 import UnifiedWalletPanel from '../wallet/UnifiedWalletPanel';
 import UnifiedExplorerPanel from '../explorer/UnifiedExplorerPanel';
 import NodeControlPanel from '../dashboard/NodeControlPanel';
@@ -23,28 +20,53 @@ interface UnifiedDashboardProps {
   handleSend: () => void;
   onRestoreClick: () => void;
   onCreateClick: () => void;
+  onWalletDelete: (address: string) => void;
   onTransactionClick: (tx: Transaction) => void;
   onNotify: (msg: string, type: 'info' | 'success' | 'error' | 'finality') => void;
   onReceiveClick: () => void;
   isStopping?: boolean;
   pendingTxCount?: number;
   txRefreshCounter?: number;
+  keyType?: WalletKeyType;
+  wallets?: LocalWalletInfo[];
+  onSelectWallet?: (address: string, keyType: WalletKeyType) => void;
 }
 
-const UnifiedDashboard: React.FC<UnifiedDashboardProps> = ({ 
-  status, balance, address, miner, blocks, transactions, supply,
-  handleToggleMiner, handleSend, onRestoreClick, onCreateClick, onTransactionClick, onNotify, onReceiveClick,
-  isStopping = false, pendingTxCount = 0, txRefreshCounter = 0
+const UnifiedDashboard: React.FC<UnifiedDashboardProps> = ({
+  status,
+  balance,
+  address,
+  miner,
+  blocks,
+  transactions,
+  supply,
+  handleToggleMiner,
+  handleSend,
+  onRestoreClick,
+  onCreateClick,
+  onWalletDelete,
+  onTransactionClick,
+  onNotify,
+  onReceiveClick,
+  isStopping = false,
+  pendingTxCount = 0,
+  txRefreshCounter = 0,
+  keyType = 'ed25519',
+  wallets = [],
+  onSelectWallet,
 }) => {
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-2 gap-8 w-full items-start relative z-10 pb-10">
-      
-      {/* 🛡️ SECTOR LEFT: WALLET COMMAND & CONTROL */}
-      <div className="dashboard-sector">
+    <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 w-full items-start pb-8">
+      {/* BENTO COLUMN LEFT: Wallet & Node Control */}
+      <div className="xl:col-span-7 dashboard-sector">
         <UnifiedWalletPanel
           balance={balance}
           address={address}
+          keyType={keyType}
+          wallets={wallets}
+          onSelectWallet={onSelectWallet}
           handleSend={handleSend}
+          onWalletDelete={onWalletDelete}
           onRestoreClick={onRestoreClick}
           onCreateClick={onCreateClick}
           onTransactionClick={onTransactionClick}
@@ -52,7 +74,7 @@ const UnifiedDashboard: React.FC<UnifiedDashboardProps> = ({
           pendingTxCount={pendingTxCount}
           txRefreshCounter={txRefreshCounter}
         />
-        
+
         <NodeControlPanel
           status={status}
           miner={miner}
@@ -62,9 +84,9 @@ const UnifiedDashboard: React.FC<UnifiedDashboardProps> = ({
         />
       </div>
 
-      {/* 🛰️ SECTOR RIGHT: NETWORK EXPLORER MATRIX */}
-      <div className="dashboard-sector">
-        <UnifiedExplorerPanel 
+      {/* BENTO COLUMN RIGHT: Network Telemetry & Explorer Matrix */}
+      <div className="xl:col-span-5 dashboard-sector">
+        <UnifiedExplorerPanel
           status={status}
           miner={miner}
           blocks={blocks}
@@ -73,9 +95,6 @@ const UnifiedDashboard: React.FC<UnifiedDashboardProps> = ({
           onTransactionClick={onTransactionClick}
         />
       </div>
-
-      {/* ⚡ TACTICAL VERTICAL DIVIDER (Absolute) */}
-      <div className="hidden lg:block absolute top-0 bottom-20 left-1/2 -translate-x-1/2 w-[1px] bg-gradient-to-b from-transparent via-white/10 to-transparent pointer-events-none z-0" />
     </div>
   );
 };

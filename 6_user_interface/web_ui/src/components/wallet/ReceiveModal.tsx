@@ -10,20 +10,23 @@
 
 import React, { useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { X, Copy, Check, QrCode } from 'lucide-react';
+import { X, Copy, Check, QrCode, Shield } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
+import type { WalletKeyType } from '../../api';
 
 interface ReceiveModalProps {
   isOpen: boolean;
   onClose: () => void;
   address: string;
+  keyType?: WalletKeyType;
 }
 
 import { useLanguage } from '../../LanguageContext';
 
-const ReceiveModal: React.FC<ReceiveModalProps> = ({ isOpen, onClose, address }) => {
+const ReceiveModal: React.FC<ReceiveModalProps> = ({ isOpen, onClose, address, keyType = 'ed25519' }) => {
   const [copied, setCopied] = useState(false);
-  const { t } = useLanguage();
+  const { t, lang } = useLanguage();
+  const isQuantum = keyType === 'mldsa65';
 
   const handleCopy = () => {
     navigator.clipboard.writeText(address);
@@ -84,13 +87,34 @@ const ReceiveModal: React.FC<ReceiveModalProps> = ({ isOpen, onClose, address })
 
             {/* Address Display */}
             <div className="vanguard-flex-v vanguard-gap-tiny">
-              <span className="tactical-label text-[10px] text-center opacity-40">{t.entity_address}</span>
+              <div className="flex items-center justify-center gap-2">
+                <span className="tactical-label text-[10px] text-center opacity-40">{t.entity_address}</span>
+                {isQuantum ? (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9px] font-mono font-bold bg-accent-green/15 border border-accent-green/35 text-accent-green">
+                    <Shield size={10} />
+                    QUANTUM · ML-DSA-65 (V2)
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[9px] font-mono font-bold bg-accent-blue/12 border border-accent-blue/25 text-accent-blue">
+                    STANDARD · ED25519 (V1)
+                  </span>
+                )}
+              </div>
               <div className="p-4 bg-black/40 border border-white/10 rounded-xl group relative overflow-hidden">
                 <div className="absolute inset-0 bg-accent-blue/5 opacity-0 group-hover:opacity-100 transition-opacity" />
                 <p className="text-[10px] mono text-accent-blue text-center break-all leading-relaxed font-black transition-colors group-hover:text-white">
                   {address || t.wallet_not_activated}
                 </p>
               </div>
+              {isQuantum && (
+                <p className="text-[10px] text-accent-green/90 text-center leading-snug pt-1">
+                  {lang === 'vi'
+                    ? 'Địa chỉ 32-byte ẩn hoàn toàn khóa công khai lượng tử 1.952-byte sau hàm băm Blake3 — nhận tiền từ cả Ví V1/V2 và nhận thưởng đào ngay lập tức.'
+                    : lang === 'zh'
+                    ? '32字节地址将 1,952 字节抗量子公钥隐藏在 Blake3 哈希之后 — 现可立即接收 V1/V2 转账与挖矿奖励。'
+                    : '32-byte address conceals the 1,952-byte ML-DSA-65 public key behind Blake3 — ready to receive V1/V2 transfers & mining rewards immediately.'}
+                </p>
+              )}
             </div>
 
             {/* Action Buttons */}

@@ -778,6 +778,25 @@ pub fn execute_block_internal(
     height: u64,
     is_simulation: bool,
 ) -> Result<(ExecutionPayload, Vec<u8>, Vec<Transaction>), BlockExecutionError> {
+    // Mọi luồng chạy thực tế (Production) luôn bị khóa cứng theo hằng đồng thuận PQC_HARDFORK_HEIGHT.
+    execute_block_internal_with_pqc_height(
+        block_body_raw,
+        miner_address,
+        expected_parent_hash,
+        height,
+        is_simulation,
+        crypto_primitives::PQC_HARDFORK_HEIGHT,
+    )
+}
+
+fn execute_block_internal_with_pqc_height(
+    block_body_raw: Vec<u8>,
+    miner_address: Vec<u8>,
+    expected_parent_hash: Vec<u8>,
+    height: u64,
+    is_simulation: bool,
+    pqc_activation_height: u64,
+) -> Result<(ExecutionPayload, Vec<u8>, Vec<Transaction>), BlockExecutionError> {
     log::info!("[SCL-EXEC-V3] 🚀 Thực thi Khối #{} (Chế độ: {})", height, if is_simulation { "MÔ PHỎNG" } else { "GHI THỰC" });
 
     // [VANGUARD-RECEIPT-BATCH] Khai báo danh sách tạm thời thu thập toàn bộ biên lai giao dịch thành công trong khối
@@ -959,6 +978,10 @@ pub fn execute_block_internal(
             if tx.amount > 0 {
                 return Err(format!("Coinbase transaction (Index 0) must have amount == 0 at TX #{}", idx));
             }
+            // Tại sao cấm sender_pubkey ở giao dịch Coinbase: Ngăn thợ đào hoặc peer độc hại nhồi dữ liệu rác không được xác thực chữ ký vào thân khối.
+            if !tx.sender_pubkey.is_empty() {
+                return Err(format!("Coinbase transaction (Index 0) must not contain sender_pubkey at TX #{}", idx));
+            }
         } else {
             if tx.amount == 0 {
                 return Err(format!("Regular transaction (Index > 0) must have amount > 0 at TX #{}", idx));
@@ -967,8 +990,20 @@ pub fn execute_block_internal(
             if tx.chain_id != 25062025 {
                 return Err(format!("Invalid Chain ID ({}) at TX #{}: Mainnet yêu cầu 25062025", tx.chain_id, idx));
             }
-            if tx.version != 1 {
-                return Err(format!("Invalid Transaction Version ({}) at TX #{}: Yêu cầu Version 1", tx.version, idx));
+            match tx.version {
+                1 => {}
+                2 => {
+                    if height < pqc_activation_height {
+                        return Err(format!(
+                            "PQC Transaction (Version 2) chưa được kích hoạt tại khối #{} (Yêu cầu >= #{})",
+                            height,
+                            pqc_activation_height
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(format!("Invalid Transaction Version ({}) at TX #{}: Chỉ hỗ trợ Version 1 hoặc 2", tx.version, idx));
+                }
             }
         }
 
@@ -987,22 +1022,12 @@ pub fn execute_block_internal(
         // 2. Tính toán Signing Hash (TxID chuẩn) - Không băm full hash
         let tx_signing_hash = crypto_primitives::calculate_signing_hash(tx);
 
-        // 3. Xác thực chữ ký
+        // 3. Xác thực chữ ký theo phiên bản giao dịch (V1: Ed25519, V2: ML-DSA-65)
         // CHỈ XÁC THỰC CHỮ KÝ NẾU NHẬN TỪ MẠNG (is_simulation = false)
         // Nếu là mô phỏng (tạo khối), Go đã verify rồi -> Tin tưởng tuyệt đối, bypass để tiết kiệm CPU
-        if !is_simulation {
-            if let Some(sig) = &tx.signature {
-                if sig.value.len() != 64 {
-                    return Err(format!("Invalid Signature Length at TX #{}", idx));
-                }
-                let mut sig_bytes = [0u8; 64];
-                sig_bytes.copy_from_slice(&sig.value);
-                
-                if !crypto_primitives::verify_ed25519_signature(&s_addr, &tx_signing_hash, &sig_bytes) {
-                    return Err(format!("Invalid Signature at TX #{}", idx));
-                }
-            } else if tx.amount > 0 {
-                return Err(format!("Missing Signature at TX #{}", idx));
+        if !is_simulation && tx.amount > 0 {
+            if let Err(e) = crypto_primitives::verify_transaction_signature_by_version(tx, &s_addr, &tx_signing_hash) {
+                return Err(format!("{} at TX #{}", e, idx));
             }
         }
 
@@ -1113,12 +1138,12 @@ pub fn execute_block_internal(
                 }
             }
 
-            if !fee_logic::is_valid_fee(tx.fee) {
-                let error_message = format!("Invalid Fee at TX #{}", idx);
+            if !fee_logic::is_valid_fee_for_version(tx.fee, tx.version) {
+                let error_message = format!("Invalid Fee ({} VNT) for TX Version {} at TX #{}", tx.fee, tx.version, idx);
                 if is_simulation {
                     continue;
                 } else {
-                    log::error!("[ECONOMY] 🔴 PHÍ SAI QUY ĐỊNH: TXID {}", hex::encode(&tx_signing_hash));
+                    log::error!("[ECONOMY] 🔴 PHÍ SAI QUY ĐỊNH (v{}): TXID {}", tx.version, hex::encode(&tx_signing_hash));
                     return Err(BlockExecutionError { message: error_message, failing_tx_index: idx as i32 });
                 }
             }
@@ -1394,32 +1419,15 @@ pub fn execute_block_internal(
 
 
 
-/// [LỚP 1] Kiểm tra định dạng và chữ ký thô
+/// [LỚP 1] Kiểm tra định dạng và chữ ký thô (hỗ trợ cả Version 1 Ed25519 và Version 2 ML-DSA-65)
 pub fn validate_transaction_sig(tx: &Transaction) -> Result<(), Status> {
-    // [EISD-L1] Chữ ký Ed25519 phải đủ 64 bytes
-    let sig_bytes = tx.signature.as_ref()
-        .map(|s| s.value.clone())
-        .unwrap_or_default();
-    
-    if sig_bytes.len() != 64 {
-        return Err(Status::unauthenticated("[EISD-L1] Định dạng chữ ký không hợp lệ"));
-    }
-    
-    // Thực thi verify chữ ký thực tế với ed25519-dalek (thông qua crypto_genesis)
     let sender_bytes = tx.sender.as_ref().map(|a| a.value.clone()).unwrap_or_default();
     let sender_addr: [u8; 32] = sender_bytes.try_into()
         .map_err(|_| Status::invalid_argument("Sender address không hợp lệ"))?;
-    
-    let msg_arr = crate::crypto_primitives::calculate_signing_hash(tx);
-    
-    let mut sig_arr = [0u8; 64];
-    sig_arr.copy_from_slice(&sig_bytes);
 
-    let is_valid = crypto_primitives::verify_ed25519_signature(&sender_addr, &msg_arr, &sig_arr);
-    if !is_valid {
-        return Err(Status::unauthenticated("[EISD-L1] Chữ ký Ed25519 giả mạo hoặc không khớp!"));
-    }
-    Ok(())
+    let msg_arr = crate::crypto_primitives::calculate_signing_hash(tx);
+    crypto_primitives::verify_transaction_signature_by_version(tx, &sender_addr, &msg_arr)
+        .map_err(|e| Status::unauthenticated(format!("[EISD-L1] {}", e)))
 }
 
 /// [LỚP 2] Kiểm tra trạng thái và số dư trước giao dịch
@@ -2088,7 +2096,7 @@ pub fn authoritative_sign(data: Vec<u8>, private_key: Vec<u8>) -> anyhow::Result
     Ok(sig.to_vec())
 }
 
-/// [V1.0 REFACTORED] Tự tay Rust đóng gói và ký Giao dịch (Source of Truth)
+/// [V1.0 REFACTORED] Tự tay Rust đóng gói và ký Giao dịch Version 1 Ed25519 (tương thích ngược)
 pub fn prepare_transaction(
     sender: Vec<u8>,
     receiver: Vec<u8>,
@@ -2098,39 +2106,88 @@ pub fn prepare_transaction(
     private_key: Vec<u8>,
     recent_block_hash: Vec<u8>,
 ) -> anyhow::Result<Transaction> {
+    prepare_transaction_with_version(sender, receiver, amount, fee, nonce, private_key, recent_block_hash, 1)
+}
+
+/// Đóng gói và ký Giao dịch theo phiên bản (Version 1: Ed25519, Version 2: Kháng Lượng Tử ML-DSA-65).
+/// Tại sao tách tham số `version`: Dùng chung một ống dẫn ký chuẩn xác tại Rust Core (Source of Truth)
+/// cho cả ví Tiêu chuẩn V1 lẫn ví Kháng Lượng Tử V2 (private_key luôn là 32-byte seed đã cách ly miền).
+pub fn prepare_transaction_with_version(
+    sender: Vec<u8>,
+    receiver: Vec<u8>,
+    amount: u64,
+    fee: u64,
+    nonce: u64,
+    private_key: Vec<u8>,
+    recent_block_hash: Vec<u8>,
+    version: u64,
+) -> anyhow::Result<Transaction> {
     if private_key.len() != 32 {
-        return Err(anyhow::anyhow!("Private Key không hợp lệ"));
+        return Err(anyhow::anyhow!("Private Key / Seed không hợp lệ (yêu cầu đúng 32 bytes)"));
+    }
+    if sender.len() != 32 || receiver.len() != 32 {
+        return Err(anyhow::anyhow!("Địa chỉ người gửi hoặc người nhận không hợp lệ (yêu cầu 32 bytes)"));
     }
 
-    // 1. Tạo đối tượng TX thô
-    let mut tx = Transaction {
-        version: 1,
-        sender: Some(crate::proto::common::Address { value: sender }),
-        receiver: Some(crate::proto::common::Address { value: receiver }),
-        amount,
-        fee,
-        nonce,
-        timestamp: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos() as u64,
-        recent_block_hash,
-        signature: None,
-        chain_id: 25062025,
-    };
+    let effective_version = if version == 0 { 1 } else { version };
+    let mut seed_arr = [0u8; 32];
+    seed_arr.copy_from_slice(&private_key);
 
-    // 2. Tính Signing Hash
-    let signing_hash = crypto_primitives::calculate_signing_hash(&tx);
-    
-    // 3. Ký bằng Rust
-    let mut priv_arr = [0u8; 32];
-    priv_arr.copy_from_slice(&private_key);
-    let sig_bytes = crypto_primitives::sign_ed25519(&priv_arr, &signing_hash);
-    
-    // 4. Gắn chữ ký vào TX
-    tx.signature = Some(crate::proto::common::Signature { value: sig_bytes.to_vec() });
-    
-    Ok(tx)
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+
+    match effective_version {
+        1 => {
+            let mut tx = Transaction {
+                version: 1,
+                sender: Some(crate::proto::common::Address { value: sender }),
+                receiver: Some(crate::proto::common::Address { value: receiver }),
+                amount,
+                fee,
+                nonce,
+                timestamp,
+                recent_block_hash,
+                signature: None,
+                chain_id: 25062025,
+                sender_pubkey: Vec::new(),
+            };
+            let signing_hash = crypto_primitives::calculate_signing_hash(&tx);
+            let sig_bytes = crypto_primitives::sign_ed25519(&seed_arr, &signing_hash);
+            tx.signature = Some(crate::proto::common::Signature { value: sig_bytes.to_vec() });
+            Ok(tx)
+        }
+        2 => {
+            // Sinh khóa công khai ML-DSA-65 từ seed 32-byte và xác nhận khớp tuyệt đối với địa chỉ sender
+            let (pk_bytes, _) = crypto_primitives::derive_mldsa65_keypair_from_seed(&seed_arr);
+            let derived_addr = crypto_primitives::derive_mldsa65_address(&pk_bytes);
+            if derived_addr.as_slice() != sender.as_slice() {
+                return Err(anyhow::anyhow!("Khóa công khai ML-DSA-65 sinh từ Seed không khớp với địa chỉ người gửi"));
+            }
+
+            let mut tx = Transaction {
+                version: 2,
+                sender: Some(crate::proto::common::Address { value: sender }),
+                receiver: Some(crate::proto::common::Address { value: receiver }),
+                amount,
+                fee,
+                nonce,
+                timestamp,
+                recent_block_hash,
+                signature: None,
+                chain_id: 25062025,
+                sender_pubkey: pk_bytes.to_vec(),
+            };
+
+            let signing_hash = crypto_primitives::calculate_signing_hash(&tx);
+            let (_, sig_bytes) = crypto_primitives::sign_mldsa65_deterministic(&seed_arr, &signing_hash)
+                .map_err(|e| anyhow::anyhow!("Lỗi ký ML-DSA-65: {}", e))?;
+            tx.signature = Some(crate::proto::common::Signature { value: sig_bytes.to_vec() });
+            Ok(tx)
+        }
+        v => Err(anyhow::anyhow!("Phiên bản giao dịch không được hỗ trợ: {}", v)),
+    }
 }
 
 
@@ -3116,5 +3173,364 @@ pub fn import_state_snapshot_path(path: String, version: u64) -> ExecutionResult
         success: true,
         error_msg: "".into(),
         failing_tx_index: -1,
+    }
+}
+
+#[cfg(test)]
+pub(crate) static TEST_DB_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+mod pqc_transfer_e2e_tests {
+    use super::*;
+    use crate::state_manager::{AccountState, StateManager, TrackedTx, CF_RECEIPTS, GLOBAL_STATE_MANAGER};
+    use crate::proto::block::BlockBody;
+    use crate::proto::common::Address;
+    use borsh::BorshDeserialize;
+    use ed25519_dalek::SigningKey;
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, OnceLock};
+    use tempfile::tempdir;
+
+    static E2E_MGR_HOLDER: OnceLock<(Arc<StateManager>, tempfile::TempDir)> = OnceLock::new();
+
+    fn get_sandbox_mgr() -> Arc<StateManager> {
+        if let Some(existing) = state_manager::get_state_manager() {
+            return existing;
+        }
+        let (mgr, _) = E2E_MGR_HOLDER.get_or_init(|| {
+            let tmp_dir = tempdir().expect("Tạo thư mục sandbox tạm thời thất bại");
+            let db_path = tmp_dir.path().to_str().unwrap().to_string();
+            let mgr = StateManager::try_new(db_path).expect("Khởi tạo StateManager sandbox thất bại");
+            let _ = GLOBAL_STATE_MANAGER.set(mgr.clone());
+            (mgr, tmp_dir)
+        });
+        mgr.clone()
+    }
+
+    fn reset_sandbox_db(mgr: &StateManager) {
+        let cfs = [
+            "default",
+            state_manager::CF_JMT,
+            state_manager::CF_ACC,
+            state_manager::CF_META,
+            state_manager::CF_RECEIPTS,
+            state_manager::CF_BLOCKS,
+            state_manager::CF_BLOCK_BODIES,
+            state_manager::CF_BLOCK_TXS,
+            state_manager::CF_TOUCHED_ACCS,
+            state_manager::CF_HEADERS,
+            state_manager::CF_COINBASE,
+            state_manager::CF_SMT_NODES,
+            state_manager::CF_ACC_HISTORY,
+            state_manager::CF_MEMPOOL,
+            state_manager::CF_TX_INDEX,
+            state_manager::CF_ACC_SYNC_STAGING,
+            state_manager::CF_REORG_BACKUP,
+            state_manager::CF_KEYHASH_TO_ADDR,
+        ];
+        for cf_name in &cfs {
+            if let Some(cf) = mgr.db.cf_handle(cf_name) {
+                let mut batch = rocksdb::WriteBatch::default();
+                for item in mgr.db.iterator_cf(cf, rocksdb::IteratorMode::Start) {
+                    if let Ok((k, _)) = item {
+                        batch.delete_cf(cf, k);
+                    }
+                }
+                let _ = mgr.db.write(batch);
+            }
+        }
+        mgr.current_version.store(0, Ordering::SeqCst);
+        mgr.actual_total_supply.store(0, Ordering::SeqCst);
+        if let Ok(mut cache) = state_manager::RECENT_HASHES_CACHE.write() {
+            cache.clear();
+        }
+    }
+
+    fn make_coinbase(miner: [u8; 32], ts: u64) -> Transaction {
+        Transaction {
+            version: 1,
+            sender: None,
+            receiver: Some(Address { value: miner.to_vec() }),
+            amount: 0,
+            fee: 0,
+            nonce: 0,
+            timestamp: ts,
+            recent_block_hash: vec![0u8; 32],
+            signature: None,
+            chain_id: 25062025,
+            sender_pubkey: Vec::new(),
+        }
+    }
+
+    /// Kiểm thử End-to-End chuyển tiền thực tế bằng khóa lượng tử ML-DSA-65 (V2) xuyên suốt
+    /// từ tạo ví, ký giao dịch, thực thi khối, cập nhật JMT/RocksDB, biên lai TrackedTx đến chống gian lận.
+    #[test]
+    fn test_e2e_quantum_mldsa65_transfer_block_execution() {
+        let _guard = TEST_DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mgr = get_sandbox_mgr();
+        reset_sandbox_db(&mgr);
+
+        // 1. Khởi tạo các thực thể: Miner, Ví Thường V1 (Ed25519), Ví Kháng Lượng Tử V2 (ML-DSA-65), Ví Nhận C
+        let miner_addr = [0xAAu8; 32];
+        let v1_seed = [0x11u8; 32];
+        let v1_addr: [u8; 32] = SigningKey::from_bytes(&v1_seed).verifying_key().to_bytes();
+
+        let v2_seed = [0x42u8; 32];
+        let (v2_pk, _) = crypto_primitives::derive_mldsa65_keypair_from_seed(&v2_seed);
+        let v2_addr = crypto_primitives::derive_mldsa65_address(&v2_pk);
+
+        let receiver_c = [0xCCu8; 32];
+
+        // Khởi tạo Genesis #0 và cấp vốn ban đầu 10_000_000 VNT (0.1 GO) cho Ví V1 trong JMT/RocksDB
+        let genesis_hash = [0x01u8; 32];
+        mgr.put_block_hash(0, &genesis_hash);
+        let init_v1_state = AccountState {
+            btc_z: 10_000_000,
+            ..AccountState::default()
+        };
+        let (batch0, _root0) = mgr.prepare_smt_write_batch(
+            &vec![(v1_addr, borsh::to_vec(&init_v1_state).unwrap())],
+            0,
+        );
+        mgr.db.write(batch0).expect("Ghi trạng thái Genesis #0 thất bại");
+
+        // --- GIAI ĐOẠN A (CHẾ ĐỘ DORMANT HIỆN TẠI): V1 Ed25519 CHUYỂN TIỀN VÀO VÍ LƯỢNG TỬ V2 ---
+        let tx_v1_to_v2 = prepare_transaction_with_version(
+            v1_addr.to_vec(),
+            v2_addr.to_vec(),
+            5_000_000, // 0.05 GO
+            fee_logic::FEE_STANDARD, // 250 VNT
+            0,
+            v1_seed.to_vec(),
+            genesis_hash.to_vec(),
+            1,
+        )
+        .expect("Ký giao dịch V1 -> V2 thất bại");
+
+        let body1 = BlockBody {
+            transactions: vec![make_coinbase(miner_addr, 1_775_000_001), tx_v1_to_v2],
+        };
+        // Gọi thẳng hàm production execute_block_transactions (PQC_HARDFORK_HEIGHT = u64::MAX)
+        let res1 = execute_block_transactions(
+            body1.encode_to_vec(),
+            miner_addr.to_vec(),
+            genesis_hash.to_vec(),
+            1,
+            false,
+        );
+        assert!(res1.success, "Khối #1 (V1 -> V2) trong chế độ Dormant phải thành công: {}", res1.error_msg);
+        let block1_hash = [0x02u8; 32];
+        mgr.put_block_hash(1, &block1_hash);
+
+        let v1_after_b1 = mgr.get_account_state(&v1_addr);
+        let v2_after_b1 = mgr.get_account_state(&v2_addr);
+        assert_eq!(v1_after_b1.btc_z, 10_000_000 - 5_000_000 - 250 - 1_000);
+        assert_eq!(v1_after_b1.nonce, 1);
+        assert_eq!(v2_after_b1.btc_z, 5_000_000, "Ví Lượng Tử V2 phải nhận đủ 5.000.000 VNT");
+        assert_eq!(v2_after_b1.nonce, 0);
+
+        // --- GIAI ĐOẠN B (CHỐT CHẶN DORMANT): THỬ CHI TIÊU BẰNG V2 KHI CHƯA KÍCH HOẠT HARDFORK ---
+        let tx_v2_spend_1 = prepare_transaction_with_version(
+            v2_addr.to_vec(),
+            receiver_c.to_vec(),
+            1_500_000, // 0.015 GO
+            fee_logic::FEE_PQC_STANDARD, // 750 VNT (x3 phí gốc)
+            0,
+            v2_seed.to_vec(),
+            block1_hash.to_vec(),
+            2,
+        )
+        .expect("Ký giao dịch V2 ML-DSA-65 thất bại");
+        assert_eq!(tx_v2_spend_1.version, 2);
+        assert_eq!(tx_v2_spend_1.sender_pubkey.len(), crypto_primitives::MLDSA65_PK_LEN);
+        assert_eq!(
+            tx_v2_spend_1.signature.as_ref().unwrap().value.len(),
+            crypto_primitives::MLDSA65_SIG_LEN
+        );
+
+        let body2_dormant = BlockBody {
+            transactions: vec![make_coinbase(miner_addr, 1_775_000_060), tx_v2_spend_1.clone()],
+        };
+        let res2_dormant = execute_block_transactions(
+            body2_dormant.encode_to_vec(),
+            miner_addr.to_vec(),
+            block1_hash.to_vec(),
+            2,
+            false,
+        );
+        assert!(
+            !res2_dormant.success && res2_dormant.error_msg.contains("chưa được kích hoạt"),
+            "Chế độ Dormant bắt buộc phải từ chối chi tiêu V2: {:?}",
+            res2_dormant
+        );
+        assert_eq!(mgr.get_account_state(&v2_addr).btc_z, 5_000_000, "Số dư V2 phải bất biến sau khi bị chặn Dormant");
+
+        // --- GIAI ĐOẠN C (SANDBOX KÍCH HOẠT HARDFORK TẠI #2): CHUYỂN TIỀN THẬT BẰNG KHÓA LƯỢNG TỬ ML-DSA-65 ---
+        let tx_v2_id_1 = crypto_primitives::calculate_signing_hash(&tx_v2_spend_1);
+        let (payload2, _tx_root2, valid_txs2) = execute_block_internal_with_pqc_height(
+            body2_dormant.encode_to_vec(),
+            miner_addr.to_vec(),
+            block1_hash.to_vec(),
+            2,
+            false, // GHI THỰC (xác thực đầy đủ chữ ký ML-DSA-65 + EISD Conservation Law)
+            2,     // Sandbox Hardfork kích hoạt tại khối #2
+        )
+        .expect("Thực thi khối #2 với giao dịch chuyển tiền ML-DSA-65 phải thành công");
+
+        assert_eq!(valid_txs2.len(), 2);
+        assert_ne!(payload2.final_root.to_vec(), res1.state_root, "JMT State Root phải thay đổi sau giao dịch V2");
+        mgr.db.write(payload2.state_batch).expect("Chốt khối #2 xuống RocksDB thất bại");
+        mgr.current_version.store(2, Ordering::SeqCst);
+        let block2_hash = [0x03u8; 32];
+        mgr.put_block_hash(2, &block2_hash);
+
+        // Kiểm chứng số dư, Nonce và Biên lai TrackedTx trên RocksDB sau giao dịch V2 đầu tiên
+        let v2_after_b2 = mgr.get_account_state(&v2_addr);
+        let c_after_b2 = mgr.get_account_state(&receiver_c);
+        assert_eq!(
+            v2_after_b2.btc_z,
+            5_000_000 - 1_500_000 - 750 - 1_000,
+            "Ví V2 phải bị trừ đúng amount + 750 VNT (phí PQC x3) + 1000 VNT (creation fee)"
+        );
+        assert_eq!(v2_after_b2.nonce, 1, "Nonce ví V2 phải tăng từ 0 -> 1");
+        assert_eq!(c_after_b2.btc_z, 1_500_000, "Ví nhận C phải nhận đủ 1.500.000 VNT");
+
+        let receipt_cf = mgr.db.cf_handle(CF_RECEIPTS).expect("Missing CF_RECEIPTS");
+        let raw_receipt = mgr
+            .db
+            .get_cf(receipt_cf, &tx_v2_id_1)
+            .unwrap()
+            .expect("Biên lai TrackedTx của giao dịch ML-DSA-65 phải được lưu trong CF_RECEIPTS");
+        let receipt = TrackedTx::try_from_slice(&raw_receipt).expect("Giải mã TrackedTx thất bại");
+        assert_eq!(receipt.status, 1);
+        assert_eq!(receipt.fee, 750);
+        assert_eq!(receipt.sender, v2_addr);
+        assert_eq!(receipt.receiver, receiver_c);
+        assert_eq!(receipt.sender_prev_balance, 5_000_000);
+        assert_eq!(receipt.sender_post_balance, 3_498_250);
+        assert_eq!(receipt.receiver_post_balance, 1_500_000);
+
+        // --- GIAI ĐOẠN D: GIAO DỊCH V2 THỨ 2 (NONCE = 1, PHÍ PRIORITY x3 = 1500 VNT, KHÔNG CÒN CREATION FEE) ---
+        let tx_v2_spend_2 = prepare_transaction_with_version(
+            v2_addr.to_vec(),
+            receiver_c.to_vec(),
+            500_000,
+            fee_logic::FEE_PQC_PRIORITY, // 1500 VNT
+            1,
+            v2_seed.to_vec(),
+            block2_hash.to_vec(),
+            2,
+        )
+        .expect("Ký giao dịch V2 lần 2 thất bại");
+
+        let body3 = BlockBody {
+            transactions: vec![make_coinbase(miner_addr, 1_775_000_120), tx_v2_spend_2],
+        };
+        let (payload3, _, _) = execute_block_internal_with_pqc_height(
+            body3.encode_to_vec(),
+            miner_addr.to_vec(),
+            block2_hash.to_vec(),
+            3,
+            false,
+            2,
+        )
+        .expect("Thực thi khối #3 (V2 Nonce 1, Priority 1500 VNT) phải thành công");
+        mgr.db.write(payload3.state_batch).expect("Chốt khối #3 xuống RocksDB thất bại");
+        mgr.current_version.store(3, Ordering::SeqCst);
+        let block3_hash = [0x04u8; 32];
+        mgr.put_block_hash(3, &block3_hash);
+
+        let v2_after_b3 = mgr.get_account_state(&v2_addr);
+        let c_after_b3 = mgr.get_account_state(&receiver_c);
+        assert_eq!(v2_after_b3.btc_z, 3_498_250 - 500_000 - 1_500);
+        assert_eq!(v2_after_b3.nonce, 2);
+        assert_eq!(c_after_b3.btc_z, 2_000_000);
+
+        // --- GIAI ĐOẠN E: KIỂM THỬ CÁC CHỐT CHẶN AN NINH KHI CHUYỂN TIỀN V2 TẠI KHỐI #4 ---
+        // E1. Từ chối giao dịch V2 dùng mức phí thấp của V1 (250 VNT thay vì 750/1500/3000)
+        let tx_low_fee = prepare_transaction_with_version(
+            v2_addr.to_vec(),
+            receiver_c.to_vec(),
+            100_000,
+            fee_logic::FEE_STANDARD, // 250 VNT -> SAI cho V2
+            2,
+            v2_seed.to_vec(),
+            block3_hash.to_vec(),
+            2,
+        )
+        .unwrap();
+        let err_low_fee = execute_block_internal_with_pqc_height(
+            BlockBody { transactions: vec![make_coinbase(miner_addr, 1_775_000_180), tx_low_fee] }.encode_to_vec(),
+            miner_addr.to_vec(),
+            block3_hash.to_vec(),
+            4,
+            false,
+            2,
+        )
+        .err()
+        .expect("Phải trả về lỗi khi phí V2 chỉ là 250 VNT");
+        assert!(err_low_fee.message.contains("Invalid Fee"), "Phải chặn phí 250 VNT cho V2: {}", err_low_fee.message);
+
+        // E2. Từ chối chữ ký ML-DSA-65 bị sửa 1 bit
+        let mut tx_bad_sig = prepare_transaction_with_version(
+            v2_addr.to_vec(),
+            receiver_c.to_vec(),
+            100_000,
+            fee_logic::FEE_PQC_VIP, // 3000 VNT
+            2,
+            v2_seed.to_vec(),
+            block3_hash.to_vec(),
+            2,
+        )
+        .unwrap();
+        tx_bad_sig.signature.as_mut().unwrap().value[10] ^= 0x01;
+        let err_bad_sig = execute_block_internal_with_pqc_height(
+            BlockBody { transactions: vec![make_coinbase(miner_addr, 1_775_000_180), tx_bad_sig] }.encode_to_vec(),
+            miner_addr.to_vec(),
+            block3_hash.to_vec(),
+            4,
+            false,
+            2,
+        )
+        .err()
+        .expect("Phải trả về lỗi khi chữ ký ML-DSA-65 bị giả mạo");
+        assert!(err_bad_sig.message.contains("Invalid ML-DSA-65 Signature"), "Phải chặn chữ ký ML-DSA-65 giả: {}", err_bad_sig.message);
+
+        // E3. Từ chối Replay / Double-Spend (dùng lại Nonce = 0 đã tiêu)
+        let err_replay = execute_block_internal_with_pqc_height(
+            BlockBody { transactions: vec![make_coinbase(miner_addr, 1_775_000_180), tx_v2_spend_1] }.encode_to_vec(),
+            miner_addr.to_vec(),
+            block3_hash.to_vec(),
+            4,
+            false,
+            2,
+        )
+        .err()
+        .expect("Phải trả về lỗi khi lặp lại Nonce cũ");
+        assert!(err_replay.message.contains("Nonce Mismatch"), "Phải chặn Replay Nonce V2: {}", err_replay.message);
+
+        // E4. Từ chối vượt quá số dư khả dụng
+        let tx_over_bal = prepare_transaction_with_version(
+            v2_addr.to_vec(),
+            receiver_c.to_vec(),
+            9_000_000, // > 2_996_750 VNT hiện có
+            fee_logic::FEE_PQC_STANDARD,
+            2,
+            v2_seed.to_vec(),
+            block3_hash.to_vec(),
+            2,
+        )
+        .unwrap();
+        let err_over_bal = execute_block_internal_with_pqc_height(
+            BlockBody { transactions: vec![make_coinbase(miner_addr, 1_775_000_180), tx_over_bal] }.encode_to_vec(),
+            miner_addr.to_vec(),
+            block3_hash.to_vec(),
+            4,
+            false,
+            2,
+        )
+        .err()
+        .expect("Phải trả về lỗi khi số dư không đủ");
+        assert!(err_over_bal.message.contains("Insufficient Balance"), "Phải chặn chi tiêu vượt số dư V2: {}", err_over_bal.message);
     }
 }

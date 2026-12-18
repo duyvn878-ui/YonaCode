@@ -74,15 +74,22 @@ const PoolView: React.FC<PoolViewProps> = ({ status, onNotify }) => {
     }
   };
 
+  const isPoolMiningDisabled = true; // [V8.0] Cấu hình vô hiệu hóa pool mining
+
+  // Ngừng hoàn toàn polling ra VPS khi Pool Mining đang bị vô hiệu hóa
   useEffect(() => {
+    if (isPoolMiningDisabled) return;
     fetchPoolStatus();
     const interval = setInterval(() => {
-      fetchPoolStatus();
+      if (document.visibilityState === 'visible') {
+        fetchPoolStatus();
+      }
     }, 3000);
     return () => clearInterval(interval);
-  }, []);
+  }, [isPoolMiningDisabled]);
 
   useEffect(() => {
+    if (isPoolMiningDisabled) return;
     setIsMining(status?.node_mode === "full-mining");
     if (status?.cpu_intensity) {
       setIntensity(status.cpu_intensity);
@@ -97,28 +104,25 @@ const PoolView: React.FC<PoolViewProps> = ({ status, onNotify }) => {
         setHasInitialized(true);
       }
     }
-  }, [status?.node_mode, status?.cpu_intensity, status?.is_pool_mining, status?.pool_miner_device, hasInitialized]);
+  }, [isPoolMiningDisabled, status?.node_mode, status?.cpu_intensity, status?.is_pool_mining, status?.pool_miner_device, hasInitialized]);
 
-  const isPoolMiningDisabled = true; // [V8.0] Cấu hình vô hiệu hóa pool mining
-  
   if (isPoolMiningDisabled) {
-    const disabledTitle = lang === 'vi' 
-      ? 'TÍNH NĂNG KHAI THÁC BỂ ĐÀO ĐÃ BỊ VÔ HIỆU HÓA' 
-      : 'POOL MINING HAS BEEN DISABLED';
+    const disabledTitle = lang === 'vi'
+      ? 'Tính năng khai thác bể đào hiện đang tạm khóa'
+      : 'Pool Mining Is Currently Disabled';
     const disabledDesc = lang === 'vi'
-      ? 'Tính năng khai thác qua Pool hiện đang bị vô hiệu hóa trên hệ thống và không khả dụng ở thời điểm hiện tại.'
-      : 'Pool mining features are currently disabled on the system and not available at this moment.';
+      ? 'Tính năng khai thác qua Pool đang được vô hiệu hóa trên hệ thống Full Node. Vui lòng sử dụng chế độ Solo Mining tại mục Khai thác.'
+      : 'Pool mining is currently disabled on this Full Node. Please use Solo Mining in the Mining tab.';
 
     return (
-      <div className="flex flex-col items-center justify-center min-h-[400px] vanguard-glass p-8 border border-white/10 rounded-2xl relative overflow-hidden shadow-2xl animate-in fade-in duration-500 w-full">
-        <div className="absolute inset-0 bg-gradient-to-br from-accent-red/5 via-transparent to-transparent pointer-events-none" />
-        <div className="w-16 h-16 rounded-full bg-accent-red/10 border border-accent-red/20 flex items-center justify-center text-accent-red mb-6 shadow-[0_0_30px_rgba(239,68,68,0.2)] animate-pulse">
-          <AlertTriangle size={32} />
+      <div className="flex flex-col items-center justify-center min-h-[380px] vanguard-glass p-8 w-full text-center gap-4">
+        <div className="w-14 h-14 rounded-2xl bg-accent-amber/12 border border-accent-amber/30 flex items-center justify-center text-accent-amber">
+          <AlertTriangle size={28} />
         </div>
-        <h2 className="text-xl font-black text-white uppercase tracking-wider mb-2 text-center drop-shadow-[0_0_15px_rgba(255,255,255,0.1)]">
+        <h2 className="text-lg font-extrabold text-white uppercase tracking-wide">
           {disabledTitle}
         </h2>
-        <p className="text-sm text-white/60 text-center max-w-md leading-relaxed">
+        <p className="text-sm text-text-secondary max-w-md leading-relaxed">
           {disabledDesc}
         </p>
       </div>

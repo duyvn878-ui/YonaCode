@@ -258,18 +258,18 @@ var nodeStartCmd = &cobra.Command{
 		walletServer, _ := cmd.Flags().GetBool("wallet-server")
 		walletToken, _ := cmd.Flags().GetString("wallet-token")
 
-		// Cấu hình Logger Lumberjack động dựa trên cờ `--write-log`
+		// Cấu hình Logger Lumberjack động dựa trên cờ `--write-log`, bọc qua DualLangWriter để hỗ trợ log song ngữ
 		if writeLog {
-			log.SetOutput(&lumberjack.Logger{
+			log.SetOutput(i18n.NewDualLangWriter(&lumberjack.Logger{
 				Filename:   filepath.Join(dbPath, "node_system.log"),
 				MaxSize:    50, // megabytes
 				MaxBackups: 3,
 				MaxAge:     28,   // days
 				Compress:   true, // nén gzip
-			})
+			}))
 			log.Println("[NODE] 📝 Đã kích hoạt ghi log hệ thống ra file node_system.log")
 		} else {
-			log.SetOutput(os.Stderr)
+			log.SetOutput(i18n.NewDualLangWriter(os.Stderr))
 			log.Println("[NODE] 🕊️ Chế độ bảo vệ SSD: Chỉ ghi nhận log hệ thống ra Console.")
 		}
 
@@ -754,7 +754,7 @@ var poolMineCmd = &cobra.Command{
 		}
 
 		if minerPath == "" {
-			log.Fatalf(i18n.T("pool_err_no_miner", minerBin))
+			log.Fatalf("%s", i18n.T("pool_err_no_miner", minerBin))
 		}
 
 		poolIP := os.Getenv("YONA_POOL_IP")
@@ -764,8 +764,8 @@ var poolMineCmd = &cobra.Command{
 
 		var minerCmd *exec.Cmd
 		if strings.ToLower(device) == "gpu" {
-			log.Printf(i18n.T("pool_start_gpu", poolIP))
-			log.Printf(i18n.T("pool_wallet_info", address))
+			log.Printf("%s", i18n.T("pool_start_gpu", poolIP))
+			log.Printf("%s", i18n.T("pool_wallet_info", address))
 			if customURL != "" {
 				host := customURL
 				port := "8080"
@@ -779,8 +779,8 @@ var poolMineCmd = &cobra.Command{
 				minerCmd = exec.Command(minerPath, address)
 			}
 		} else {
-			log.Printf(i18n.T("pool_start_cpu", poolIP))
-			log.Printf(i18n.T("pool_wallet_info", address))
+			log.Printf("%s", i18n.T("pool_start_cpu", poolIP))
+			log.Printf("%s", i18n.T("pool_wallet_info", address))
 			argsList := []string{"--address", address}
 			if threads > 0 {
 				argsList = append(argsList, "--threads", fmt.Sprintf("%d", threads))
@@ -796,7 +796,7 @@ var poolMineCmd = &cobra.Command{
 		minerCmd.Env = os.Environ()
 
 		if err := minerCmd.Run(); err != nil {
-			log.Fatalf(i18n.T("pool_err_run", err))
+			log.Fatalf("%s", i18n.T("pool_err_run", err))
 		}
 	},
 }

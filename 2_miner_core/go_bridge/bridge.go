@@ -91,6 +91,22 @@ type Bridge struct {
 
 	// [gRPC-RECOVERY-PATH] Lưu trữ dbPath để tự động mở RocksDB khi hồi sinh SCL Server
 	dbPath string
+
+	// Cờ bảo trì nguyên tử (0: vận hành bình thường, 1: đang tạm dừng lõi SCL để thay thế/nhập dữ liệu sổ cái)
+	// Tại sao: Ngăn HealthMonitor và EventStream tự hồi sinh scl_server giữa lúc hệ thống đang đổi tên thư mục RocksDB.
+	inMaintenance int32
+}
+
+// IsInMaintenance kiểm tra xem cầu nối có đang tạm dừng bảo trì dữ liệu hay không
+func (b *Bridge) IsInMaintenance() bool {
+	return atomic.LoadInt32(&b.inMaintenance) == 1
+}
+
+// GetDbPath trả về đường dẫn thư mục RocksDB hiện tại của lõi SCL
+func (b *Bridge) GetDbPath() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.dbPath
 }
 
 // SetSyncing bật/tắt cờ trạng thái đồng bộ chuỗi nặng
@@ -264,6 +280,11 @@ func (b *Bridge) startHealthMonitor() {
 	// [VANGUARD-HEALTH-FIX] Tăng nhịp tim lên 10s để tránh báo động giả khi Node đang bận xử lý Batch nặng
 	ticker := time.NewTicker(10 * time.Second)
 	for range ticker.C {
+		// Bỏ qua kiểm tra sức khỏe khi đang ở chế độ bảo trì nạp dữ liệu sổ cái
+		// Tại sao: Tránh HealthMonitor tự khởi động lại scl_server khi thư mục RocksDB đang được thay thế.
+		if b.IsInMaintenance() {
+			continue
+		}
 		if b.serverCmd == nil || b.serverCmd.Process == nil {
 			continue
 		}
@@ -462,6 +483,219 @@ func (b *Bridge) restartServer() {
 	}
 }
 
+// closeAllClientsLocked đóng toàn bộ 7 kênh gRPC đang mở (yêu cầu đã giữ khóa b.mu)
+// Tại sao: Tránh rò rỉ file descriptor và đảm bảo không còn lời gọi RPC nào gửi tới tiến trình scl_server cũ khi bảo trì.
+func (b *Bridge) closeAllClientsLocked() {
+	if b.eventCancel != nil {
+		b.eventCancel()
+		b.eventCancel = nil
+	}
+	if b.sclClient != nil && b.sclClient.conn != nil {
+		_ = b.sclClient.conn.Close()
+	}
+	if b.minerSclClient != nil && b.minerSclClient != b.sclClient && b.minerSclClient.conn != nil {
+		_ = b.minerSclClient.conn.Close()
+	}
+	for _, txClient := range b.txClientPool {
+		if txClient != nil && txClient != b.sclClient && txClient.conn != nil {
+			_ = txClient.conn.Close()
+		}
+	}
+	b.txClientPool = nil
+	if b.uiSclClient != nil && b.uiSclClient != b.sclClient && b.uiSclClient.conn != nil {
+		_ = b.uiSclClient.conn.Close()
+	}
+	if b.fastSclClient != nil && b.fastSclClient != b.sclClient && b.fastSclClient.conn != nil {
+		_ = b.fastSclClient.conn.Close()
+	}
+	if b.adminSclClient != nil && b.adminSclClient != b.sclClient && b.adminSclClient.conn != nil {
+		_ = b.adminSclClient.conn.Close()
+	}
+	if b.eventSclClient != nil && b.eventSclClient != b.sclClient && b.eventSclClient.conn != nil {
+		_ = b.eventSclClient.conn.Close()
+	}
+}
+
+// SuspendForMaintenance tạm dừng hoàn toàn lõi Rust SCL để giải phóng khóa tệp RocksDB (LOCK) phục vụ nạp dữ liệu sổ cái.
+// Tại sao: Trên Windows và Linux, RocksDB giữ độc quyền tệp LOCK khi scl_server đang chạy; mọi thao tác thay thế thư mục DB
+// bắt buộc phải dừng tiến trình này sạch sẽ và vô hiệu hóa HealthMonitor trong lúc hoán đổi thư mục.
+func (b *Bridge) SuspendForMaintenance() error {
+	if !atomic.CompareAndSwapInt32(&b.inMaintenance, 0, 1) {
+		return fmt.Errorf("hệ thống đang trong trạng thái bảo trì dữ liệu")
+	}
+	b.SetSyncing(true)
+
+	// Gửi tín hiệu tạm dừng đào trước khi đóng kết nối gRPC
+	b.SetMiningPause(true)
+
+	b.mu.Lock()
+	b.closeAllClientsLocked()
+	serverCmd := b.serverCmd
+	minerCmd := b.minerCmd
+	gpuMinerCmd := b.gpuMinerCmd
+	b.mu.Unlock()
+
+	if minerCmd != nil && minerCmd.Process != nil {
+		_ = minerCmd.Process.Kill()
+	}
+	if gpuMinerCmd != nil && gpuMinerCmd.Process != nil {
+		_ = gpuMinerCmd.Process.Kill()
+	}
+	if serverCmd != nil && serverCmd.Process != nil {
+		_ = serverCmd.Process.Kill()
+		// Chờ tối đa 6 giây để hệ điều hành thu hồi tiến trình và giải phóng hoàn toàn file handle RocksDB
+		deadline := time.Now().Add(6 * time.Second)
+		for time.Now().Before(deadline) {
+			if serverCmd.ProcessState != nil && serverCmd.ProcessState.Exited() {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+
+	// Khoảng đệm ngắn giúp hệ điều hành (đặc biệt Windows) giải phóng hoàn toàn handle khóa đĩa
+	time.Sleep(500 * time.Millisecond)
+	log.Printf("[BRIDGE-MAINTENANCE] Đã tạm dừng lõi SCL và giải phóng khóa RocksDB an toàn.")
+	return nil
+}
+
+// ResumeAfterMaintenance khởi động lại lõi Rust SCL, tái lập 7 kênh gRPC và nạp nóng cơ sở dữ liệu sổ cái mới.
+// Tại sao: Cho phép người dùng nạp dữ liệu sổ cái mới và tiếp tục vận hành ngay lập tức mà không cần tắt hay mở lại ứng dụng Node.
+func (b *Bridge) ResumeAfterMaintenance() error {
+	b.mu.Lock()
+	port := b.sclPort
+	if port <= 0 {
+		port = 50051
+	}
+	if b.authToken == "" {
+		b.authToken = generateSecureToken()
+	}
+	dbPath := b.dbPath
+	b.mu.Unlock()
+
+	log.Printf("[BRIDGE-MAINTENANCE] Đang khởi động lại lõi SCL tại cổng %d...", port)
+	if err := b.ensureSclServer(port); err != nil {
+		return fmt.Errorf("không thể khởi chạy lại scl_server: %w", err)
+	}
+
+	targetAddr := fmt.Sprintf("127.0.0.1:%d", port)
+	client, err := NewSclClient(targetAddr)
+	if err != nil {
+		return fmt.Errorf("không thể kết nối gRPC tới scl_server sau khi nạp nóng: %w", err)
+	}
+	client.SetAuthToken(b.authToken)
+
+	minerClient, mErr := NewSclClient(targetAddr)
+	if mErr != nil {
+		minerClient = client
+	} else {
+		minerClient.SetAuthToken(b.authToken)
+	}
+
+	var txPool []*SclClient
+	for i := 0; i < 5; i++ {
+		if tc, tErr := NewSclClient(targetAddr); tErr == nil {
+			tc.SetAuthToken(b.authToken)
+			txPool = append(txPool, tc)
+		}
+	}
+	if len(txPool) == 0 {
+		txPool = append(txPool, client)
+	}
+
+	uiClient, uErr := NewSclClient(targetAddr)
+	if uErr != nil {
+		uiClient = client
+	} else {
+		uiClient.SetAuthToken(b.authToken)
+	}
+
+	fastClient, fErr := NewSclClient(targetAddr)
+	if fErr != nil {
+		fastClient = client
+	} else {
+		fastClient.SetAuthToken(b.authToken)
+	}
+
+	adminClient, aErr := NewSclClient(targetAddr)
+	if aErr != nil {
+		adminClient = client
+	} else {
+		adminClient.SetAuthToken(b.authToken)
+	}
+
+	eventClient, eErr := NewSclClient(targetAddr)
+	if eErr != nil {
+		eventClient = client
+	} else {
+		eventClient.SetAuthToken(b.authToken)
+	}
+
+	b.mu.Lock()
+	b.sclClient = client
+	b.minerSclClient = minerClient
+	b.txClientPool = txPool
+	b.uiSclClient = uiClient
+	b.fastSclClient = fastClient
+	b.adminSclClient = adminClient
+	b.eventSclClient = eventClient
+	b.mu.Unlock()
+
+	// Xóa toàn bộ cache cũ trong RAM của Bridge để tránh hiển thị chiều cao/nguồn cung của DB cũ
+	b.cacheMu.Lock()
+	b.cachedHeight = 0
+	b.cachedSupply = 0
+	b.cachedBlockReward = 0
+	b.cachedHighestHeader = nil
+	b.cachedDifficulty = nil
+	b.cacheMu.Unlock()
+
+	// Chờ ngắn để server sẵn sàng nhận yêu cầu InitSCL
+	time.Sleep(1500 * time.Millisecond)
+
+	if dbPath != "" {
+		log.Printf("[BRIDGE-MAINTENANCE] Đang mở lại RocksDB tại: %s", dbPath)
+		b.InitSCL(dbPath)
+	}
+
+	// Xác thực thực tế DB mới đã mở thành công và trả về StateRoot 32 bytes hợp lệ
+	if !b.CheckFFILink() {
+		return fmt.Errorf("lõi Rust SCL không thể mở hoặc xác thực dữ liệu RocksDB mới")
+	}
+
+	atomic.StoreInt32(&b.inMaintenance, 0)
+	b.SetSyncing(false)
+	log.Printf("[BRIDGE-MAINTENANCE] Nạp nóng lõi SCL và mở lại RocksDB thành công.")
+	return nil
+}
+
+// ForceKillServerForRollback dừng tiến trình scl_server khi đang trong chế độ bảo trì để phục vụ hoàn tác (rollback) bản backup.
+// Tại sao: Nếu DB mới không mở được sau ResumeAfterMaintenance, tiến trình scl_server mới khởi chạy cần bị đóng sạch trước khi đổi tên trả lại thư mục sao lưu.
+func (b *Bridge) ForceKillServerForRollback() {
+	b.mu.Lock()
+	b.closeAllClientsLocked()
+	serverCmd := b.serverCmd
+	b.mu.Unlock()
+
+	if serverCmd != nil && serverCmd.Process != nil {
+		_ = serverCmd.Process.Kill()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if serverCmd.ProcessState != nil && serverCmd.ProcessState.Exited() {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	time.Sleep(500 * time.Millisecond)
+}
+
+// CancelMaintenanceMode tắt cờ bảo trì trong trường hợp lỗi xảy ra trước khi dừng lõi SCL
+func (b *Bridge) CancelMaintenanceMode() {
+	atomic.StoreInt32(&b.inMaintenance, 0)
+	b.SetSyncing(false)
+}
+
 func (b *Bridge) ensureSclServer(port int) error {
 	// 1. Phân giải đường dẫn thông minh
 	exePath, _ := os.Executable()
@@ -527,8 +761,14 @@ func (b *Bridge) ensureSclServer(port int) error {
 			cmd.Stderr = io.Discard
 		}
 	} else {
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = io.MultiWriter(os.Stderr, log.Writer())
+		// Dẫn stdout/stderr của tiến trình Rust scl_server qua log.Writer() (đã bọc DualLangWriter)
+		// Tại sao: Bảo đảm cả log Rust Core lẫn Go Node đều chuyển đổi đồng nhất VI/EN/Dual theo thời gian thực.
+		w := log.Writer()
+		if w == nil {
+			w = os.Stderr
+		}
+		cmd.Stdout = w
+		cmd.Stderr = w
 	}
 
 	// [VANGUARD-FIX] Kế thừa môi trường OS và bơm Token bảo mật trực tiếp cho Rust Core nhận
@@ -564,7 +804,7 @@ func (b *Bridge) startHashrateTicker() {
 }
 
 func (b *Bridge) updateHashrate() {
-	if b.sclClient == nil {
+	if b.IsInMaintenance() || b.sclClient == nil {
 		return
 	}
 
@@ -1016,12 +1256,16 @@ func (b *Bridge) SetNodeConfig(data []byte) error {
 }
 
 func (b *Bridge) PrepareTransaction(sender, receiver []byte, amount, fee, nonce uint64, privKey []byte, recentHash []byte) (*go_bridge_pb.Transaction, error) {
+	return b.PrepareTransactionWithVersion(sender, receiver, amount, fee, nonce, privKey, recentHash, 1)
+}
+
+func (b *Bridge) PrepareTransactionWithVersion(sender, receiver []byte, amount, fee, nonce uint64, privKey []byte, recentHash []byte, version uint64) (*go_bridge_pb.Transaction, error) {
 	// [TX-ISOLATION-POOL] Định tuyến qua hồ bơi txClientPool luân phiên chuyên biệt cho việc dựng transaction
 	client := b.getTxClient()
 	if client == nil {
 		return nil, fmt.Errorf("txSclClient pool not initialized")
 	}
-	return client.PrepareTransaction(sender, receiver, amount, fee, nonce, privKey, recentHash)
+	return client.PrepareTransactionWithVersion(sender, receiver, amount, fee, nonce, privKey, recentHash, version)
 }
 
 func (b *Bridge) CalculateTxRoot(txs []*go_bridge_pb.Transaction, height uint64) []byte {
@@ -1423,8 +1667,8 @@ func (b *Bridge) CalculateTxHashesBatch(rawTxs [][]byte, height uint64) ([][]byt
 
 func (b *Bridge) startEventStreamListener() {
 	for {
-		if b.eventSclClient == nil {
-			time.Sleep(5 * time.Second)
+		if b.IsInMaintenance() || b.eventSclClient == nil {
+			time.Sleep(1 * time.Second)
 			continue
 		}
 

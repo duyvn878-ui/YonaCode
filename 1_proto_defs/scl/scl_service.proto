@@ -243,6 +243,8 @@ message PrepareTxRequest {
     bytes private_key = 6;
     bytes recent_block_hash = 7;
     uint64 height = 8;
+    // Phiên bản giao dịch: 0 hoặc 1 = Ed25519 (V1), 2 = Kháng Lượng Tử ML-DSA-65 (V2)
+    uint64 version = 9;
 }
 
 message MempoolEntry {

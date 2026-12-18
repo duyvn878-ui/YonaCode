@@ -1,8 +1,30 @@
 package i18n
 
-import "fmt"
+import (
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+)
 
-var CurrentLang = "vnm"
+var (
+	langMu      sync.RWMutex
+	CurrentLang = initDefaultLang()
+)
+
+func initDefaultLang() string {
+	envLang := strings.ToLower(strings.TrimSpace(os.Getenv("YONA_LANG")))
+	switch envLang {
+	case "en", "eng", "english":
+		return "eng"
+	case "dual", "bi", "bilingual":
+		return "dual"
+	case "zh", "zho", "cn":
+		return "zho"
+	default:
+		return "vnm"
+	}
+}
 
 var translations = map[string]map[string]string{
 	"vnm": {
@@ -225,7 +247,25 @@ var translations = map[string]map[string]string{
 
 // T thực hiện dịch một key sang ngôn ngữ hiện tại.
 func T(key string, args ...interface{}) string {
-	langDict, ok := translations[CurrentLang]
+	langMu.RLock()
+	cur := CurrentLang
+	langMu.RUnlock()
+
+	if cur == "dual" {
+		viDict := translations["vnm"]
+		enDict := translations["eng"]
+		viVal, okVi := viDict[key]
+		enVal, okEn := enDict[key]
+		if okVi && okEn {
+			if len(args) > 0 {
+				return fmt.Sprintf(viVal, args...) + " | " + fmt.Sprintf(enVal, args...)
+			}
+			return viVal + " | " + enVal
+		}
+		cur = "vnm"
+	}
+
+	langDict, ok := translations[cur]
 	if !ok {
 		langDict = translations["vnm"]
 	}
@@ -241,9 +281,37 @@ func T(key string, args ...interface{}) string {
 	return val
 }
 
-// SetLang thiết lập ngôn ngữ hiện tại (vnm, eng hoặc zho).
-func SetLang(lang string) {
-	if lang == "eng" || lang == "vnm" || lang == "zho" {
-		CurrentLang = lang
+// NormalizeLang chuẩn hóa mã ngôn ngữ về dạng chuẩn (vnm, eng, dual, zho).
+func NormalizeLang(lang string) string {
+	switch strings.ToLower(strings.TrimSpace(lang)) {
+	case "en", "eng", "english":
+		return "eng"
+	case "vi", "vnm", "vn", "vietnamese":
+		return "vnm"
+	case "dual", "bi", "bilingual", "vi+en", "en+vi":
+		return "dual"
+	case "zh", "zho", "cn", "chinese":
+		return "zho"
+	default:
+		return ""
 	}
+}
+
+// SetLang thiết lập ngôn ngữ hiện tại (vnm, eng, dual hoặc zho) an toàn đa luồng.
+func SetLang(lang string) bool {
+	norm := NormalizeLang(lang)
+	if norm == "" {
+		return false
+	}
+	langMu.Lock()
+	CurrentLang = norm
+	langMu.Unlock()
+	return true
+}
+
+// GetLang trả về mã ngôn ngữ hiện tại của hệ thống log/CLI.
+func GetLang() string {
+	langMu.RLock()
+	defer langMu.RUnlock()
+	return CurrentLang
 }

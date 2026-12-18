@@ -77,7 +77,8 @@ const TransactionDetailModal: React.FC<TransactionDetailModalProps> = ({ tx, onC
   // Tại sao không dùng error_message: Chuỗi ký tự có thể bị cache cũ, parse sai, hoặc thiếu exclusion.
   // status_code: 0 = Đang chờ, 1 = Thành công, 2+ = Lỗi/Bị từ chối bởi Rust Core.
   const txStatusCode = Number(tx?.status_code) || 0;
-  const isRejected = txStatusCode >= 2;
+  const isBusWaiting = txStatusCode === 99;
+  const isRejected = txStatusCode >= 2 && !isBusWaiting;
   const isFinalized = txConfirmations >= FINALITY_THRESHOLD && !isRejected;
   // Số khối ĐÈ LÊN đã có = confirmations - 1 (trừ đi khối chứa TX)
   const overlayBlocksDone = Math.max(0, txConfirmations - 1);
@@ -142,7 +143,9 @@ const TransactionDetailModal: React.FC<TransactionDetailModalProps> = ({ tx, onC
               </div>
               <div className="vanguard-flex-v vanguard-gap-tiny">
                 <h3 className="text-md font-black uppercase tracking-[0.2em] italic text-white">{t.tx_detail_title}</h3>
-                <span className="text-[9px] font-bold text-text-muted uppercase tracking-widest">PROTOCOL: FINALITY_V2.0</span>
+                <span className="text-[9px] font-bold text-text-muted uppercase tracking-widest">
+                  {Number(tx.version) === 2 ? 'PROTOCOL: ML-DSA-65 QUANTUM (V2)' : 'PROTOCOL: ED25519 · FINALITY_V2.0'}
+                </span>
               </div>
             </div>
             <button onClick={onClose} className="p-3 hover:bg-white/5 rounded-xl transition-all">

@@ -76,3 +76,79 @@ func TestMempool_NormalizeAddrAndByteTracking(t *testing.T) {
 		t.Fatalf("pendingSpend không được xóa về 0: got %d", mp.GetPendingSpend(normSender))
 	}
 }
+
+func TestMempool_InFlightTxBusReservationAndDuplicateNonceSafety(t *testing.T) {
+	mp := &Mempool{
+		pendingTxs:       make(map[string][]byte),
+		txTimestamp:      make(map[string]time.Time),
+		pendingSpend:     make(map[string]uint64),
+		inFlightByHash:   make(map[string]*inFlightTxInfo),
+		inFlightBySender: make(map[string]map[string]*inFlightTxInfo),
+		txBySender:       make(map[string][]*txItem),
+		txItems:          make(map[string]*txItem),
+		txSender:         make(map[string]string),
+		txReceiver:       make(map[string]string),
+		projectedNonce:   make(map[string]uint64),
+		TxBus:            make(chan []byte, 16),
+	}
+
+	sender := "223344556677889900aabbccddeeff11223344556677889900aabbccddeeff11"
+	tx1Hash := "1111111111111111111111111111111111111111111111111111111111111111"
+	tx2Hash := "2222222222222222222222222222222222222222222222222222222222222222"
+
+	// 1. Gửi TX1 (Nonce 5) vào TxBus nhưng processBusBatch chưa kịp chạy
+	if !mp.PushToTxBusReserved(tx1Hash, sender, 5, 10250, []byte("tx1"), true) {
+		t.Fatalf("PushToTxBusReserved tx1 thất bại")
+	}
+	if !mp.IsInFlight(tx1Hash) {
+		t.Fatalf("kỳ vọng IsInFlight(tx1Hash) == true")
+	}
+
+	// Nonce kế tiếp phải tăng thành 6 và PendingSpend phải tính cả 10250 VNT
+	if got := mp.GetNextNonce(sender, 5); got != 6 {
+		t.Fatalf("kỳ vọng GetNextNonce == 6 khi nonce 5 đang trong TxBus, got=%d", got)
+	}
+	if got := mp.GetExpectedNonce(sender, 5); got != 6 {
+		t.Fatalf("kỳ vọng GetExpectedNonce == 6 khi nonce 5 đang trong TxBus, got=%d", got)
+	}
+	if spend := mp.GetPendingSpend(sender); spend != 10250 {
+		t.Fatalf("kỳ vọng GetPendingSpend == 10250, got=%d", spend)
+	}
+
+	// 2. Gửi tiếp TX2 (Nonce 6) trong cửa sổ 2s -> Nonce kế tiếp tăng lên 7
+	if !mp.PushToTxBusReserved(tx2Hash, sender, 6, 20750, []byte("tx2"), true) {
+		t.Fatalf("PushToTxBusReserved tx2 thất bại")
+	}
+	if got := mp.GetNextNonce(sender, 5); got != 7 {
+		t.Fatalf("kỳ vọng GetNextNonce == 7, got=%d", got)
+	}
+	if spend := mp.GetPendingSpend(sender); spend != 31000 {
+		t.Fatalf("kỳ vọng GetPendingSpend == 31000, got=%d", spend)
+	}
+
+	// 3. Nếu tx2 bị từ chối ở processBusBatch và releaseInFlightHashes được gọi -> giải phóng nonce 6 & 20750 VNT
+	mp.releaseInFlightHashes([]string{tx2Hash})
+	if mp.IsInFlight(tx2Hash) {
+		t.Fatalf("kỳ vọng tx2Hash đã được giải phóng khỏi inFlight")
+	}
+	if got := mp.GetNextNonce(sender, 5); got != 6 {
+		t.Fatalf("kỳ vọng GetNextNonce hồi phục về 6 sau khi giải phóng tx2, got=%d", got)
+	}
+	if spend := mp.GetPendingSpend(sender); spend != 10250 {
+		t.Fatalf("kỳ vọng GetPendingSpend hồi phục về 10250, got=%d", spend)
+	}
+
+	// 4. Kiểm tra addValidatedTxLocked không làm rò rỉ pendingTxs/totalBytes nếu trùng Nonce
+	mp.mu.Lock()
+	ok1 := mp.addValidatedTxLocked(tx1Hash, []byte("tx1_payload"), sender, &pb_tx.Transaction{Nonce: 5, Amount: 1000, Fee: 250}, 0)
+	bytesAfter1 := mp.totalBytes
+	dupHash := "3333333333333333333333333333333333333333333333333333333333333333"
+	okDup := mp.addValidatedTxLocked(dupHash, []byte("dup_payload_leak_check"), sender, &pb_tx.Transaction{Nonce: 5, Amount: 1000, Fee: 250}, 0)
+	bytesAfterDup := mp.totalBytes
+	_, dupLeaked := mp.pendingTxs[dupHash]
+	mp.mu.Unlock()
+
+	if !ok1 || okDup || dupLeaked || bytesAfterDup != bytesAfter1 {
+		t.Fatalf("trùng Nonce gây rò rỉ mempool: ok1=%v okDup=%v dupLeaked=%v bytes1=%d bytesDup=%d", ok1, okDup, dupLeaked, bytesAfter1, bytesAfterDup)
+	}
+}

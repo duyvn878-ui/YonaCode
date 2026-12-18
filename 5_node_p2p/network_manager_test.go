@@ -66,9 +66,7 @@ func TestEbpPackUnpack(t *testing.T) {
 		t.Errorf("Lệch số lượng giao dịch: có %d, mong muốn %d", len(unpackedTxs), len(txsBytes))
 	}
 
-	// 6. Kiểm tra giải nén đa hình bằng UnpackTransactions (TẠM THỜI VÔ HIỆU HÓA CHO DAY-1 LAUNCH)
-	// Việc tắt EBP/TXSQ trong UnpackTransactions khiến hàm này coi gói TXSQ là 1 cục transaction thô (chờ Validator loại bỏ).
-	// Do đó, kiểm thử đa hình này tạm thời được comment lại để đảm bảo test suite chạy qua bình thường.
+	// 6. Kiểm tra giải nén đa hình bằng UnpackTransactions
 	unpackedPolymorphic := UnpackTransactions(packedData)
 	if len(unpackedPolymorphic) != len(txsBytes) {
 		t.Errorf("UnpackTransactions đa hình sai số lượng: có %d, mong muốn %d", len(unpackedPolymorphic), len(txsBytes))

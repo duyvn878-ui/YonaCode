@@ -30,8 +30,10 @@ import (
 
 	"github.com/gorilla/mux"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"lukechampine.com/blake3"
 )
@@ -41,6 +43,7 @@ const RustCryptoContext = "BTC GenZ Toi Gian PoW v1.0"
 // GatewayTx đại diện cho một giao dịch chuẩn hóa phục vụ giao diện người dùng (UI) của ví
 type GatewayTx struct {
 	TxID          string `json:"txid"`
+	Version       uint64 `json:"version,omitempty"`
 	Sender        string `json:"sender"`
 	Receiver      string `json:"receiver"`
 	Amount        uint64 `json:"amount"`
@@ -48,6 +51,7 @@ type GatewayTx struct {
 	Nonce         uint64 `json:"nonce"`
 	Timestamp     uint64 `json:"timestamp"`
 	Status        int    `json:"status"` // 0: Thành công, 99: Đang chờ, 1: Lỗi
+	ErrorMessage  string `json:"error_message,omitempty"`
 	BlockHeight   uint64 `json:"blockHeight,omitempty"`
 	Confirmations uint64 `json:"confirmations,omitempty"`
 }
@@ -341,6 +345,15 @@ func parseAddressBytes(addrStr string) ([]byte, error) {
 	return addrBytes, nil
 }
 
+func parseStrictAddressBytes(addrStr string) ([]byte, error) {
+	clean := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(addrStr, "0x")))
+	addrBytes, err := hex.DecodeString(clean)
+	if err != nil || len(addrBytes) != 32 {
+		return nil, fmt.Errorf("địa chỉ phải gồm đúng 64 ký tự hex (32 bytes)")
+	}
+	return addrBytes, nil
+}
+
 func handleGetBalance(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	addrStr := vars["address"]
@@ -455,6 +468,7 @@ func handleGetTxDetail(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"txid":          tx.TxID,
 		"ID":            tx.TxID,
+		"version":       tx.Version,
 		"sender":        tx.Sender,
 		"Sender":        tx.Sender,
 		"receiver":      tx.Receiver,
@@ -470,6 +484,7 @@ func handleGetTxDetail(w http.ResponseWriter, r *http.Request) {
 		"status":        tx.Status,
 		"status_code":   mapGatewayStatus(tx.Status),
 		"StatusCode":    mapGatewayStatus(tx.Status),
+		"error_message": tx.ErrorMessage,
 		"blockHeight":   tx.BlockHeight,
 		"Height":        tx.BlockHeight,
 		"confirmations": tx.Confirmations,
@@ -499,23 +514,33 @@ type FrontendTx struct {
 	RecentBlockHash string `json:"recent_block_hash"`
 	Signature       string `json:"signature"`
 	ChainId         uint64 `json:"chain_id"`
+	SenderPubkey    string `json:"sender_pubkey,omitempty"` // [PQC-V2] Khóa công khai ML-DSA-65 1952B (sẽ kích hoạt khi sẵn sàng cho việc fork mạng lưới để tích hợp lượng tử)
 }
 
 func handleSendRawTx(w http.ResponseWriter, r *http.Request) {
 	var ftarg FrontendTx
-	if err := json.NewDecoder(r.Body).Decode(&ftarg); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&ftarg); err != nil {
 		http.Error(w, `{"error": "Tải trọng giao dịch không hợp lệ"}`, http.StatusBadRequest)
 		return
 	}
+	defer r.Body.Close()
 
-	senderBytes, err := parseAddressBytes(ftarg.Sender)
+	senderBytes, err := parseStrictAddressBytes(ftarg.Sender)
 	if err != nil || len(senderBytes) != 32 {
-		http.Error(w, `{"error": "Địa chỉ người gửi không hợp lệ (cần 32 bytes)"}`, http.StatusBadRequest)
+		http.Error(w, `{"error": "Địa chỉ người gửi không hợp lệ (cần đúng 32 bytes / 64 hex)"}`, http.StatusBadRequest)
 		return
 	}
-	receiverBytes, err := parseAddressBytes(ftarg.Receiver)
+	receiverBytes, err := parseStrictAddressBytes(ftarg.Receiver)
 	if err != nil || len(receiverBytes) != 32 {
-		http.Error(w, `{"error": "Địa chỉ người nhận không hợp lệ (cần 32 bytes)"}`, http.StatusBadRequest)
+		http.Error(w, `{"error": "Địa chỉ người nhận không hợp lệ (cần đúng 32 bytes / 64 hex)"}`, http.StatusBadRequest)
+		return
+	}
+	if bytes.Equal(senderBytes, receiverBytes) {
+		http.Error(w, `{"error": "Không thể tự chuyển tiền cho chính địa chỉ ví gửi"}`, http.StatusBadRequest)
+		return
+	}
+	if ftarg.ChainId != 25062025 {
+		http.Error(w, `{"error": "Sai Chain ID (Mạng YonaCode yêu cầu chain_id = 25062025)"}`, http.StatusBadRequest)
 		return
 	}
 	recentBlockHashBytes, err := hex.DecodeString(strings.TrimPrefix(ftarg.RecentBlockHash, "0x"))
@@ -528,9 +553,34 @@ func handleSendRawTx(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error": "Chữ ký giao dịch không hợp lệ"}`, http.StatusBadRequest)
 		return
 	}
+	var senderPubkeyBytes []byte
+	if strings.TrimSpace(ftarg.SenderPubkey) != "" {
+		senderPubkeyBytes, err = hex.DecodeString(strings.TrimPrefix(strings.TrimSpace(ftarg.SenderPubkey), "0x"))
+		if err != nil {
+			http.Error(w, `{"error": "Khóa công khai sender_pubkey không hợp lệ"}`, http.StatusBadRequest)
+			return
+		}
+	}
+
+	txVersion := ftarg.Version
+	if txVersion == 0 {
+		txVersion = 1
+	}
+	if txVersion != 1 && txVersion != 2 {
+		http.Error(w, `{"error": "Phiên bản giao dịch không được hỗ trợ (chỉ hỗ trợ Version 1 hoặc 2)"}`, http.StatusBadRequest)
+		return
+	}
+	if txVersion == 1 && len(senderPubkeyBytes) > 0 {
+		http.Error(w, `{"error": "Giao dịch Version 1 (Ed25519) không được đính kèm sender_pubkey"}`, http.StatusBadRequest)
+		return
+	}
+	if txVersion == 2 && len(senderPubkeyBytes) != 1952 {
+		http.Error(w, `{"error": "Giao dịch Kháng Lượng Tử (Version 2) yêu cầu sender_pubkey đúng 1952 bytes"}`, http.StatusBadRequest)
+		return
+	}
 
 	tx := pb_block.Transaction{
-		Version:         ftarg.Version,
+		Version:         txVersion,
 		Sender:          &pb_block.Address{Value: senderBytes},
 		Receiver:        &pb_block.Address{Value: receiverBytes},
 		Amount:          ftarg.Amount,
@@ -540,6 +590,7 @@ func handleSendRawTx(w http.ResponseWriter, r *http.Request) {
 		RecentBlockHash: recentBlockHashBytes,
 		Signature:       &pb_block.Signature{Value: signatureBytes},
 		ChainId:         ftarg.ChainId,
+		SenderPubkey:    senderPubkeyBytes,
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -553,7 +604,7 @@ func handleSendRawTx(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err != nil {
-		// Ngay cả khi thợ đào/node từ chối giao dịch, vẫn phải tính toán txid và lưu lịch sử thất bại vào DB
+		// Ngay cả khi thợ đào/node từ chối giao dịch, vẫn tính txid và lưu lịch sử thất bại kèm error_message thực tế
 		txidBytes := calculateSigningHash(&tx)
 		txidHex := hex.EncodeToString(txidBytes)
 		txidWithPrefix := "0x" + txidHex
@@ -561,6 +612,7 @@ func handleSendRawTx(w http.ResponseWriter, r *http.Request) {
 		db.mu.Lock()
 		failedTx := &GatewayTx{
 			TxID:          txidWithPrefix,
+			Version:       tx.Version,
 			Sender:        "0x" + hex.EncodeToString(tx.Sender.Value),
 			Receiver:      "0x" + hex.EncodeToString(tx.Receiver.Value),
 			Amount:        tx.Amount,
@@ -568,6 +620,7 @@ func handleSendRawTx(w http.ResponseWriter, r *http.Request) {
 			Nonce:         tx.Nonce,
 			Timestamp:     txTimestamp,
 			Status:        1, // Thất bại / Bị từ chối
+			ErrorMessage:  err.Error(),
 			Confirmations: 0,
 		}
 		db.Transactions[txidHex] = failedTx
@@ -576,7 +629,24 @@ func handleSendRawTx(w http.ResponseWriter, r *http.Request) {
 		db.save()
 		broadcastSSE("update")
 
-		http.Error(w, fmt.Sprintf(`{"error": "%v", "txid": "%s"}`, err, txidWithPrefix), http.StatusInternalServerError)
+		httpStatus := http.StatusInternalServerError
+		if st, ok := status.FromError(err); ok {
+			switch st.Code() {
+			case codes.InvalidArgument, codes.FailedPrecondition, codes.OutOfRange, codes.PermissionDenied, codes.Unauthenticated:
+				httpStatus = http.StatusBadRequest
+			case codes.ResourceExhausted:
+				httpStatus = http.StatusTooManyRequests
+			case codes.Unavailable, codes.DeadlineExceeded:
+				httpStatus = http.StatusServiceUnavailable
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(httpStatus)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"success": false,
+			"error":   err.Error(),
+			"txid":    txidWithPrefix,
+		})
 		return
 	}
 
@@ -587,6 +657,7 @@ func handleSendRawTx(w http.ResponseWriter, r *http.Request) {
 	db.mu.Lock()
 	newTx := &GatewayTx{
 		TxID:          txidWithPrefix,
+		Version:       tx.Version,
 		Sender:        "0x" + hex.EncodeToString(tx.Sender.Value),
 		Receiver:      "0x" + hex.EncodeToString(tx.Receiver.Value),
 		Amount:        tx.Amount,
@@ -614,9 +685,11 @@ func handleSendRawTx(w http.ResponseWriter, r *http.Request) {
 
 // Cấu trúc yêu cầu tạo bản nháp giao dịch
 type PrepareTxRequest struct {
-	Sender   string `json:"sender"`
-	Receiver string `json:"receiver"`
-	Amount   uint64 `json:"amount"` // Số tiền tính bằng VNT (1 GO = 100,000,000 VNT)
+	Version      uint64 `json:"version,omitempty"`
+	Sender       string `json:"sender"`
+	Receiver     string `json:"receiver"`
+	Amount       uint64 `json:"amount"` // Số tiền tính bằng VNT (1 GO = 100,000,000 VNT)
+	SenderPubkey string `json:"sender_pubkey,omitempty"`
 }
 
 // Cấu trúc phản hồi bản nháp giao dịch đã đóng gói
@@ -636,58 +709,9 @@ type PrepareTxResponse struct {
 	ChainId         uint64 `json:"chain_id"`
 }
 
-// calculateSigningHash: Tính toán mã băm Blake3 của giao dịch bằng DeriveKey
+// calculateSigningHash: Ủy quyền về GetSigningHashNative để đảm bảo đồng nhất 100% cho cả V1 và V2 PQC.
 func calculateSigningHash(tx *pb_block.Transaction) []byte {
-	if tx == nil {
-		return nil
-	}
-	var buf bytes.Buffer
-	var tmp8 [8]byte
-	var tmp4 [4]byte
-
-	binary.LittleEndian.PutUint64(tmp8[:], tx.Version)
-	buf.Write(tmp8[:])
-
-	if tx.Sender != nil && len(tx.Sender.Value) > 0 {
-		binary.LittleEndian.PutUint32(tmp4[:], uint32(len(tx.Sender.Value)))
-		buf.Write(tmp4[:])
-		buf.Write(tx.Sender.Value)
-	} else {
-		binary.LittleEndian.PutUint32(tmp4[:], 0)
-		buf.Write(tmp4[:])
-	}
-
-	if tx.Receiver != nil && len(tx.Receiver.Value) > 0 {
-		binary.LittleEndian.PutUint32(tmp4[:], uint32(len(tx.Receiver.Value)))
-		buf.Write(tmp4[:])
-		buf.Write(tx.Receiver.Value)
-	} else {
-		binary.LittleEndian.PutUint32(tmp4[:], 0)
-		buf.Write(tmp4[:])
-	}
-
-	binary.LittleEndian.PutUint64(tmp8[:], tx.Amount)
-	buf.Write(tmp8[:])
-
-	binary.LittleEndian.PutUint64(tmp8[:], tx.Fee)
-	buf.Write(tmp8[:])
-
-	binary.LittleEndian.PutUint64(tmp8[:], tx.Nonce)
-	buf.Write(tmp8[:])
-
-	binary.LittleEndian.PutUint64(tmp8[:], tx.Timestamp)
-	buf.Write(tmp8[:])
-
-	binary.LittleEndian.PutUint32(tmp4[:], uint32(len(tx.RecentBlockHash)))
-	buf.Write(tmp4[:])
-	buf.Write(tx.RecentBlockHash)
-
-	binary.LittleEndian.PutUint64(tmp8[:], tx.ChainId)
-	buf.Write(tmp8[:])
-
-	hash := make([]byte, 32)
-	blake3.DeriveKey(hash, RustCryptoContext, buf.Bytes())
-	return hash
+	return GetSigningHashNative(tx)
 }
 
 func getFullNodeHTTPAddr() string {
@@ -706,7 +730,7 @@ func handlePrepareTx(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
 	var req PrepareTxRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, 2048)).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(PrepareTxResponse{Success: false, Error: "JSON request body không hợp lệ"})
 		return
@@ -943,6 +967,13 @@ func GetSigningHashNative(tx *pb_block.Transaction) []byte {
 
 	binary.LittleEndian.PutUint64(tmp8[:], tx.ChainId)
 	buf.Write(tmp8[:])
+
+	// [PQC-V2] Chỉ nối thêm khóa công khai ML-DSA-65 khi tx.Version == 2 (khớp 100% Rust Core & Go P2P)
+	if tx.Version == 2 {
+		binary.LittleEndian.PutUint32(tmp4[:], uint32(len(tx.SenderPubkey)))
+		buf.Write(tmp4[:])
+		buf.Write(tx.SenderPubkey)
+	}
 
 	hash := make([]byte, 32)
 	blake3.DeriveKey(hash, RustCryptoContext, buf.Bytes())

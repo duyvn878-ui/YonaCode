@@ -28,6 +28,10 @@ pub struct Transaction {
     /// Định danh mạng (Mainnet: 25062025) - Chống Replay Attack
     #[prost(uint64, tag = "11")]
     pub chain_id: u64,
+    /// \[PQC-V2\] Khóa công khai ML-DSA-65 (1952 bytes) đính kèm cho giao dịch Kháng Lượng Tử (version == 2).
+    /// Tại sao đặt tag 21: Tránh vùng reserved 12..20 để tương thích 100% với lịch sử chuỗi và wire bytes cũ.
+    #[prost(bytes = "vec", tag = "21")]
+    pub sender_pubkey: ::prost::alloc::vec::Vec<u8>,
 }
 /// Danh sách giao dịch trong một khối 20MB
 #[allow(clippy::derive_partial_eq_without_eq)]

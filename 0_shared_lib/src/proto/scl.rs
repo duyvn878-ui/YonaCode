@@ -387,6 +387,9 @@ pub struct PrepareTxRequest {
     pub recent_block_hash: ::prost::alloc::vec::Vec<u8>,
     #[prost(uint64, tag = "8")]
     pub height: u64,
+    /// Phiên bản giao dịch: 0 hoặc 1 = Ed25519 (V1), 2 = Kháng Lượng Tử ML-DSA-65 (V2)
+    #[prost(uint64, tag = "9")]
+    pub version: u64,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -21,6 +23,7 @@ import (
 	"btc_genz/2_miner_core/go_bridge"
 	node_p2p "btc_genz/5_node_p2p"
 	user_interface "btc_genz/6_user_interface"
+	"btc_genz/6_user_interface/i18n"
 	"btc_genz/6_user_interface/internal"
 	pb_block "btc_genz/proto"
 
@@ -79,7 +82,7 @@ func main() {
 		MaxAge:     28, // days
 		Compress:   true,
 	}
-	log.SetOutput(logFile)
+	log.SetOutput(i18n.NewDualLangWriter(logFile))
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
 
 	// Enable environment variable to tell Rust Core to write logs to scl_server.log
@@ -213,6 +216,16 @@ func runInteractiveShell(client pb_block.BlockchainServiceClient, dbPath string)
 			showTopMiners()
 		case "wallets":
 			showWallets(client, walletManager)
+		case "createwallet", "wallet-create":
+			handleGuidedCreateWallet(walletManager, scanner)
+		case "restorewallet", "wallet-restore":
+			handleGuidedRestoreWallet(walletManager, scanner)
+		case "deletewallet", "wallet-delete":
+			handleGuidedDeleteWallet(walletManager, scanner)
+		case "pubkey", "wallet-pubkey":
+			handleGuidedExportPubkey(walletManager, scanner)
+		case "pqc", "pqc-info":
+			showPqcInfo(client)
 		case "send":
 			handleGuidedSend(client, walletManager, scanner)
 		case "openpool", "openport", "open-pool", "sharepool", "mocong", "mocongdao", "daotrung", "congdao":
@@ -249,8 +262,13 @@ func printHelp() {
 	fmt.Printf("  %-22s : Open shared mining pool port & display IP/Port/Password for joint mining\n", "openpool [port] [pass]")
 	fmt.Printf("  %-22s : Display network hashrate and 20-block hashrate history\n", "nethash")
 	fmt.Printf("  %-22s : Display ranking of top miner addresses in the last 100 blocks\n", "miners")
-	fmt.Printf("  %-22s : List all local wallets with actual balances\n", "wallets")
-	fmt.Printf("  %-22s : Transfer GO (Guided step-by-step input)\n", "send")
+	fmt.Printf("  %-22s : List all local wallets (Standard V1 & Quantum ML-DSA-65 V2) with balances\n", "wallets")
+	fmt.Printf("  %-22s : Create new wallet (Standard Ed25519 V1 or Quantum-Safe ML-DSA-65 V2)\n", "createwallet")
+	fmt.Printf("  %-22s : Restore wallet from 12-word BIP39 Seed (V1 / V2 / Both)\n", "restorewallet")
+	fmt.Printf("  %-22s : Export wallet public key (32B Ed25519 or 1952B ML-DSA-65)\n", "pubkey")
+	fmt.Printf("  %-22s : Delete a local wallet file safely\n", "deletewallet")
+	fmt.Printf("  %-22s : Transfer GO (Supports both Standard V1 & Quantum-Safe ML-DSA-65 V2)\n", "send")
+	fmt.Printf("  %-22s : Show Post-Quantum Cryptography (NIST FIPS 204 ML-DSA-65) status & fees\n", "pqc")
 	fmt.Printf("  %-22s : Display this help menu\n", "help")
 	fmt.Printf("  %-22s : Stop services and safely exit the node\n", "exit / quit")
 	fmt.Println()
@@ -280,6 +298,240 @@ func showStatus(client pb_block.BlockchainServiceClient) {
 	fmt.Println()
 }
 
+func cliKeyTypeShort(kt string) string {
+	if internal.NormalizeKeyType(kt) == internal.KeyTypeMLDSA65 {
+		return "QUANTUM-V2"
+	}
+	return "ED25519-V1"
+}
+
+func showPqcInfo(client pb_block.BlockchainServiceClient) {
+	var currentHeight uint64
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	if st, err := client.GetStatus(ctx, &pb_block.GetStatusRequest{}); err == nil {
+		currentHeight = st.CurrentHeight
+	}
+	cancel()
+
+	color.Cyan("\n🛡️  POST-QUANTUM CRYPTOGRAPHY (NIST FIPS 204 ML-DSA-65) STATUS:")
+	fmt.Println("---------------------------------------------------------------------------------")
+	fmt.Printf("  Algorithm (V2)       : NIST FIPS 204 ML-DSA-65 (CRYSTALS-Dilithium3)\n")
+	fmt.Printf("  Public Key / Sig     : %d bytes / %d bytes\n", node_p2p.MLDSA65PublicKeySize, node_p2p.MLDSA65SignatureSize)
+	fmt.Printf("  Address Derivation   : 32 bytes = Blake3_DeriveKey(\"%s\", PubKey)\n", node_p2p.PqcAddressContext)
+	fmt.Printf("  V1 Fee Tiers         : %d / %d / %d VNT (Standard / Priority / VIP)\n", node_p2p.FeeStandard, node_p2p.FeePriority, node_p2p.FeeVIP)
+	fmt.Printf("  V2 Fee Tiers (x%d)    : %d / %d / %d VNT (Standard / Priority / VIP)\n",
+		node_p2p.PqcFeeMultiplier, node_p2p.FeePqcStandard, node_p2p.FeePqcPriority, node_p2p.FeePqcVIP)
+	fmt.Printf("  Receiving & Mining   : ACTIVE (100%% cross-compatible with V1 addresses)\n")
+	if node_p2p.IsPqcActive(currentHeight + 1) {
+		color.Green("  V2 Spending Status   : ACTIVE (Block #%d >= Hardfork #%d)", currentHeight+1, node_p2p.PqcHardforkHeight)
+	} else if node_p2p.PqcHardforkHeight == math.MaxUint64 {
+		color.Yellow("  V2 Spending Status   : DORMANT READY (sẽ kích hoạt khi sẵn sàng fork mạng lưới để tích hợp lượng tử)")
+	} else {
+		color.Yellow("  V2 Spending Status   : SCHEDULED AT BLOCK #%d (Current: #%d)", node_p2p.PqcHardforkHeight, currentHeight)
+	}
+	fmt.Println("---------------------------------------------------------------------------------")
+	fmt.Println()
+}
+
+func handleGuidedCreateWallet(wm *internal.WalletManager, scanner *bufio.Scanner) {
+	color.Cyan("\n🔐 CREATE NEW LOCAL WALLET (V1 ED25519 / V2 QUANTUM ML-DSA-65)")
+	fmt.Println("  [1] Standard Wallet (Ed25519 · TX v1 · Fast & Compact ~180B)")
+	fmt.Println("  [2] Quantum-Safe Vault (NIST FIPS 204 ML-DSA-65 · TX v2 · Fee x3)")
+	fmt.Print("👉 Select wallet type [1/2, default 1]: ")
+	if !scanner.Scan() {
+		return
+	}
+	typeChoice := strings.TrimSpace(scanner.Text())
+	walletType := internal.KeyTypeEd25519
+	defaultName := "standard"
+	if typeChoice == "2" || strings.EqualFold(typeChoice, "quantum") {
+		walletType = internal.KeyTypeMLDSA65
+		defaultName = "quantum-vault"
+	}
+
+	fmt.Printf("👉 Enter wallet name [default '%s']: ", defaultName)
+	if !scanner.Scan() {
+		return
+	}
+	name := strings.TrimSpace(scanner.Text())
+	if name == "" {
+		name = defaultName
+	}
+
+	fmt.Print("👉 Enter wallet PIN/Password: ")
+	if !scanner.Scan() {
+		return
+	}
+	password := strings.TrimSpace(scanner.Text())
+	if password == "" {
+		color.Red("❌ Error: Password cannot be empty.")
+		return
+	}
+
+	fmt.Print("👉 Enter optional BIP39 Passphrase (press Enter to skip): ")
+	if !scanner.Scan() {
+		return
+	}
+	passphrase := strings.TrimSpace(scanner.Text())
+
+	mnemonic, addr, kt, err := wm.CreateWalletWithType(name, password, passphrase, walletType)
+	if err != nil {
+		color.Red("❌ Error creating wallet: %v", err)
+		return
+	}
+
+	color.Green("\n✅ WALLET CREATED SUCCESSFULLY!")
+	fmt.Println("---------------------------------------------------------------------------------")
+	fmt.Printf("  Name       : %s\n", name)
+	fmt.Printf("  Key Type   : %s\n", cliKeyTypeShort(kt))
+	fmt.Printf("  Address    : 0x%s\n", addr)
+	fmt.Printf("  12-Words   : %s\n", mnemonic)
+	color.Yellow("  ⚠️  SAVE YOUR 12-WORD SEED OFFLINE! The same 12 words can derive both V1 and V2 vaults.")
+	fmt.Println("---------------------------------------------------------------------------------")
+	fmt.Println()
+}
+
+func handleGuidedRestoreWallet(wm *internal.WalletManager, scanner *bufio.Scanner) {
+	color.Cyan("\n♻️  RESTORE WALLET FROM 12-WORD BIP39 SEED PHRASE")
+	fmt.Print("👉 Enter 12-word BIP39 Seed Phrase: ")
+	if !scanner.Scan() {
+		return
+	}
+	seedPhrase := internal.NormalizeMnemonic(scanner.Text())
+	if seedPhrase == "" {
+		color.Red("❌ Error: Seed phrase cannot be empty.")
+		return
+	}
+
+	fmt.Print("👉 Enter optional BIP39 Passphrase (press Enter to skip): ")
+	if !scanner.Scan() {
+		return
+	}
+	passphrase := strings.TrimSpace(scanner.Text())
+
+	edAddr, qAddr, _ := wm.DeriveDualAddresses(seedPhrase, passphrase)
+	fmt.Println("\n  Derived Addresses Preview:")
+	fmt.Printf("  [1] Standard (Ed25519 · V1)          : 0x%s\n", edAddr)
+	fmt.Printf("  [2] Quantum-Safe (ML-DSA-65 · V2)    : 0x%s\n", qAddr)
+	fmt.Println("  [3] Restore BOTH Wallets (V1 + V2)")
+	fmt.Print("👉 Choose mode [1/2/3, default 1]: ")
+	if !scanner.Scan() {
+		return
+	}
+	mode := strings.TrimSpace(scanner.Text())
+
+	fmt.Print("👉 Enter wallet name [default 'restored']: ")
+	if !scanner.Scan() {
+		return
+	}
+	name := strings.TrimSpace(scanner.Text())
+	if name == "" {
+		name = "restored"
+	}
+
+	fmt.Print("👉 Enter new local PIN/Password: ")
+	if !scanner.Scan() {
+		return
+	}
+	password := strings.TrimSpace(scanner.Text())
+	if password == "" {
+		color.Red("❌ Error: Password cannot be empty.")
+		return
+	}
+
+	if mode == "3" {
+		a1, _, err1 := wm.RestoreWalletWithType(seedPhrase, name+"-v1", password, passphrase, internal.KeyTypeEd25519)
+		if err1 != nil {
+			color.Red("❌ Restore V1 failed: %v", err1)
+			return
+		}
+		a2, _, err2 := wm.RestoreWalletWithType(seedPhrase, name+"-quantum", password, passphrase, internal.KeyTypeMLDSA65)
+		if err2 != nil {
+			color.Red("❌ Restore V2 failed: %v", err2)
+			return
+		}
+		color.Green("✅ Restored BOTH wallets:\n   • [ED25519-V1] 0x%s\n   • [QUANTUM-V2] 0x%s\n", a1, a2)
+		return
+	}
+
+	wType := internal.KeyTypeEd25519
+	if mode == "2" {
+		wType = internal.KeyTypeMLDSA65
+	}
+	addr, kt, err := wm.RestoreWalletWithType(seedPhrase, name, password, passphrase, wType)
+	if err != nil {
+		color.Red("❌ Restore failed: %v", err)
+		return
+	}
+	color.Green("✅ Wallet restored [%s]: 0x%s\n", cliKeyTypeShort(kt), addr)
+}
+
+func handleGuidedDeleteWallet(wm *internal.WalletManager, scanner *bufio.Scanner) {
+	wallets, err := wm.ListWallets()
+	if err != nil || len(wallets) == 0 {
+		color.Yellow("⚠️ No local wallets found.")
+		return
+	}
+	fmt.Println("\nSelect wallet to delete:")
+	for i, w := range wallets {
+		fmt.Printf("  [%d] %-12s | %-10s | 0x%s\n", i+1, w.Name, cliKeyTypeShort(w.EffectiveKeyType()), w.Address)
+	}
+	fmt.Print("👉 Enter wallet number: ")
+	if !scanner.Scan() {
+		return
+	}
+	idx, err := strconv.Atoi(strings.TrimSpace(scanner.Text()))
+	if err != nil || idx < 1 || idx > len(wallets) {
+		color.Red("❌ Invalid selection.")
+		return
+	}
+	target := wallets[idx-1]
+	fmt.Printf("👉 Type 'DELETE' to permanently remove local file for %s (0x%s...): ", target.Name, target.Address[:12])
+	if !scanner.Scan() || strings.TrimSpace(scanner.Text()) != "DELETE" {
+		color.Yellow("🛑 Deletion cancelled.")
+		return
+	}
+	if err := wm.DeleteWallet(target.Address); err != nil {
+		color.Red("❌ Delete failed: %v", err)
+		return
+	}
+	color.Green("✅ Deleted wallet %s (0x%s)\n", target.Name, target.Address)
+}
+
+func handleGuidedExportPubkey(wm *internal.WalletManager, scanner *bufio.Scanner) {
+	wallets, err := wm.ListWallets()
+	if err != nil || len(wallets) == 0 {
+		color.Yellow("⚠️ No local wallets found.")
+		return
+	}
+	fmt.Println("\nSelect wallet to export public key:")
+	for i, w := range wallets {
+		fmt.Printf("  [%d] %-12s | %-10s | 0x%s\n", i+1, w.Name, cliKeyTypeShort(w.EffectiveKeyType()), w.Address)
+	}
+	fmt.Print("👉 Enter wallet number: ")
+	if !scanner.Scan() {
+		return
+	}
+	idx, err := strconv.Atoi(strings.TrimSpace(scanner.Text()))
+	if err != nil || idx < 1 || idx > len(wallets) {
+		color.Red("❌ Invalid selection.")
+		return
+	}
+	fmt.Print("👉 Enter wallet PIN/Password: ")
+	if !scanner.Scan() {
+		return
+	}
+	pass := strings.TrimSpace(scanner.Text())
+	wal, pubHex, err := wm.DerivePublicKeyHex(wallets[idx-1].Address, pass)
+	if err != nil {
+		color.Red("❌ Failed to derive public key: %v", err)
+		return
+	}
+	color.Cyan("\n🧬 PUBLIC KEY [%s · %d bytes]:", cliKeyTypeShort(wal.EffectiveKeyType()), len(pubHex)/2)
+	fmt.Printf("  Address    : 0x%s\n", wal.Address)
+	fmt.Printf("  Public Key : 0x%s\n\n", pubHex)
+}
+
 func showWallets(client pb_block.BlockchainServiceClient, wm *internal.WalletManager) {
 	wallets, err := wm.ListWallets()
 	if err != nil {
@@ -288,15 +540,15 @@ func showWallets(client pb_block.BlockchainServiceClient, wm *internal.WalletMan
 	}
 
 	if len(wallets) == 0 {
-		color.Yellow("⚠️ No local wallets found on this device.")
+		color.Yellow("⚠️ No local wallets found on this device. Use 'createwallet' or 'restorewallet'.")
 		return
 	}
 
 	color.Green("\n👛 LOCAL WALLETS & BALANCES:")
-	fmt.Println("---------------------------------------------------------------------------------")
-	fmt.Printf("  %-3s | %-12s | %-66s | %-15s\n", "No.", "Wallet Name", "Wallet Address", "Balance (GO)")
-	fmt.Println("---------------------------------------------------------------------------------")
-	
+	fmt.Println("----------------------------------------------------------------------------------------------")
+	fmt.Printf("  %-3s | %-12s | %-10s | %-66s | %-15s\n", "No.", "Wallet Name", "Key Type", "Wallet Address", "Balance (GO)")
+	fmt.Println("----------------------------------------------------------------------------------------------")
+
 	for i, w := range wallets {
 		addrBytes, err := hex.DecodeString(w.Address)
 		balance := 0.0
@@ -308,38 +560,59 @@ func showWallets(client pb_block.BlockchainServiceClient, wm *internal.WalletMan
 				balance = float64(accResp.Balance) / 100_000_000.0
 			}
 		}
-		fmt.Printf("  %-3d | %-12s | 0x%-64s | %.8f GO\n", i+1, w.Name, w.Address, balance)
+		fmt.Printf("  %-3d | %-12s | %-10s | 0x%-64s | %.8f GO\n",
+			i+1, w.Name, cliKeyTypeShort(w.EffectiveKeyType()), w.Address, balance)
 	}
-	fmt.Println("---------------------------------------------------------------------------------")
+	fmt.Println("----------------------------------------------------------------------------------------------")
 	fmt.Println()
 }
 
 func handleGuidedSend(client pb_block.BlockchainServiceClient, wm *internal.WalletManager, scanner *bufio.Scanner) {
-	color.Yellow("\n💸 STARTING GUIDED TRANSACTION PROCESS")
+	color.Yellow("\n💸 STARTING GUIDED TRANSACTION PROCESS (V1 ED25519 & V2 QUANTUM ML-DSA-65)")
 
 	wallets, err := wm.ListWallets()
 	if err != nil || len(wallets) == 0 {
-		color.Red("❌ Error: No local wallets available to send from.")
+		color.Red("❌ Error: No local wallets available to send from. Use 'createwallet' or 'restorewallet' first.")
 		return
 	}
 
 	// 1. Select sender wallet
 	fmt.Println("Available sending wallets:")
 	for i, w := range wallets {
-		fmt.Printf("  [%d] %s (0x%s...)\n", i+1, w.Name, w.Address[:8])
+		fmt.Printf("  [%d] %-12s [%s] (0x%s...)\n", i+1, w.Name, cliKeyTypeShort(w.EffectiveKeyType()), w.Address[:12])
 	}
 	fmt.Print("👉 Enter sending wallet number: ")
-	if !scanner.Scan() { return }
+	if !scanner.Scan() {
+		return
+	}
 	choiceIdx, err := strconv.Atoi(strings.TrimSpace(scanner.Text()))
 	if err != nil || choiceIdx < 1 || choiceIdx > len(wallets) {
 		color.Red("❌ Error: Invalid selection.")
 		return
 	}
 	senderWallet := wallets[choiceIdx-1]
+	txVersion := senderWallet.TxVersion()
 	senderAddrBytes, _ := hex.DecodeString(senderWallet.Address)
 
-	// Fetch sender account state (nonce + balance) via gRPC
+	// Get network status early so Quantum V2 dormant gate gives immediate UX feedback
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	statusResp, err := client.GetStatus(ctx, &pb_block.GetStatusRequest{})
+	cancel()
+	if err != nil {
+		color.Red("❌ Error: Could not fetch network status: %v", err)
+		return
+	}
+
+	if txVersion == 2 && !node_p2p.IsPqcActive(statusResp.CurrentHeight+1) {
+		color.Yellow("\n⏳ [QUANTUM V2 DORMANT HARDFORK MODE]")
+		color.Yellow("   Giao dịch chi tiêu từ Ví Kháng Lượng Tử (ML-DSA-65 / Version 2) đã sẵn sàng trong mã nguồn")
+		color.Yellow("   và sẽ được kích hoạt khi sẵn sàng cho việc fork mạng lưới để tích hợp lượng tử.")
+		color.Cyan("   Ví 0x%s hiện vẫn nhận tiền và phần thưởng đào bình thường.\n", senderWallet.Address)
+		return
+	}
+
+	// Fetch sender account state (nonce + balance) via gRPC
+	ctx, cancel = context.WithTimeout(context.Background(), 3*time.Second)
 	accResp, err := client.GetAccount(ctx, &pb_block.GetAccountRequest{Address: senderAddrBytes})
 	cancel()
 	if err != nil {
@@ -349,49 +622,74 @@ func handleGuidedSend(client pb_block.BlockchainServiceClient, wm *internal.Wall
 
 	// 2. Input receiver wallet address
 	fmt.Print("👉 Enter receiver wallet address (32-bytes hex / 0x...): ")
-	if !scanner.Scan() { return }
-	receiverStr := strings.TrimSpace(scanner.Text())
-	receiverStr = strings.TrimPrefix(receiverStr, "0x")
+	if !scanner.Scan() {
+		return
+	}
+	receiverStr := strings.TrimPrefix(strings.TrimSpace(scanner.Text()), "0x")
 	receiverAddrBytes, err := hex.DecodeString(receiverStr)
 	if err != nil || len(receiverAddrBytes) != 32 {
-		color.Red("❌ Error: Invalid receiver address format.")
+		color.Red("❌ Error: Invalid receiver address format (must be 64 hex chars).")
+		return
+	}
+	if bytes.Equal(senderAddrBytes, receiverAddrBytes) {
+		color.Red("❌ Error: Cannot transfer funds to your own sender address.")
 		return
 	}
 
 	// 3. Input amount
 	fmt.Print("👉 Enter amount of GO to transfer: ")
-	if !scanner.Scan() { return }
+	if !scanner.Scan() {
+		return
+	}
 	amountGO, err := strconv.ParseFloat(strings.TrimSpace(scanner.Text()), 64)
-	if err != nil || amountGO <= 0 {
+	if err != nil || amountGO <= 0 || math.IsNaN(amountGO) || math.IsInf(amountGO, 0) || amountGO > 21_000_000 {
 		color.Red("❌ Error: Invalid amount value.")
 		return
 	}
 
-	vntAmount := uint64(amountGO * 100_000_000.0)
-	fee := uint64(1000) // Default fee: 1000 nanoGO
+	// 4. Select fee tier (automatically scaled x3 for Quantum V2)
+	stdFee := node_p2p.NormalizeFeeForVersion(node_p2p.FeeStandard, txVersion)
+	priFee := node_p2p.NormalizeFeeForVersion(node_p2p.FeePriority, txVersion)
+	vipFee := node_p2p.NormalizeFeeForVersion(node_p2p.FeeVIP, txVersion)
+	fmt.Printf("Select network fee tier ([1] Standard=%d VNT | [2] Priority=%d VNT | [3] VIP=%d VNT) [default 2]: ", stdFee, priFee, vipFee)
+	if !scanner.Scan() {
+		return
+	}
+	tierInput := strings.TrimSpace(scanner.Text())
+	fee := priFee
+	if tierInput == "1" {
+		fee = stdFee
+	} else if tierInput == "3" {
+		fee = vipFee
+	}
 
-	if vntAmount+fee > accResp.Balance {
-		color.Red("❌ Error: Insufficient balance. Available: %.8f GO (Fee: %.8f GO)", float64(accResp.Balance)/100_000_000.0, float64(fee)/100_000_000.0)
+	creationFee := uint64(0)
+	ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+	if recAcc, recErr := client.GetAccount(ctx, &pb_block.GetAccountRequest{Address: receiverAddrBytes}); recErr == nil {
+		if recAcc.Balance == 0 && recAcc.Nonce == 0 {
+			creationFee = 1000
+		}
+	}
+	cancel()
+
+	vntAmount := uint64(math.Round(amountGO * 100_000_000.0))
+	totalNeeded := vntAmount + fee + creationFee
+	if accResp.Balance < totalNeeded {
+		color.Red("❌ Error: Insufficient balance. Available: %.8f GO, Needed: %.8f GO (Fee: %.8f GO, New-Account Fee: %.8f GO)",
+			float64(accResp.Balance)/1e8, float64(totalNeeded)/1e8, float64(fee)/1e8, float64(creationFee)/1e8)
 		return
 	}
 
-	// 4. Input PIN/Password
+	// 5. Input PIN/Password
 	fmt.Print("👉 Enter wallet PIN/Password: ")
-	if !scanner.Scan() { return }
+	if !scanner.Scan() {
+		return
+	}
 	password := strings.TrimSpace(scanner.Text())
 
 	seed, err := wm.GetSeed(senderWallet.Address, password)
-	if err != nil {
+	if err != nil || len(seed) < 32 {
 		color.Red("❌ Error: Invalid password or wallet decryption failed.")
-		return
-	}
-
-	// Get latest block hash
-	ctx, cancel = context.WithTimeout(context.Background(), 3*time.Second)
-	statusResp, err := client.GetStatus(ctx, &pb_block.GetStatusRequest{})
-	cancel()
-	if err != nil {
-		color.Red("❌ Error: Could not fetch network status: %v", err)
 		return
 	}
 
@@ -404,39 +702,58 @@ func handleGuidedSend(client pb_block.BlockchainServiceClient, wm *internal.Wall
 	cancel()
 
 	var recentHash []byte
-	if err2 == nil && blockResp.Found {
+	if err2 == nil && blockResp.Found && blockResp.Block != nil {
 		headerBytes, _ := proto.Marshal(blockResp.Block.Header)
 		ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
 		hashResp, err := client.CalculateBlockHeaderHash(ctx, &pb_block.RawBytes{Data: headerBytes})
 		cancel()
 		if err == nil {
 			recentHash = hashResp.Value
-		} else {
-			recentHash = make([]byte, 32)
 		}
-	} else {
+	}
+	if len(recentHash) != 32 {
 		recentHash = make([]byte, 32)
 	}
 
-	// 5. Confirm transaction
+	var senderPubkey []byte
+	if txVersion == 2 {
+		pk, _, err := node_p2p.DeriveMLDSA65KeypairFromSeed(seed[:32])
+		if err != nil {
+			color.Red("❌ Error deriving ML-DSA-65 keypair: %v", err)
+			return
+		}
+		senderPubkey = pk.Bytes()
+		derivedAddr, err := node_p2p.DeriveMLDSA65Address(senderPubkey)
+		if err != nil || !bytes.Equal(derivedAddr, senderAddrBytes) {
+			color.Red("❌ Security error: Derived Quantum address does not match wallet address!")
+			return
+		}
+	}
+
+	// 6. Confirm transaction
 	fmt.Println("\n-------------------------------------------")
-	fmt.Printf("Sender  : %s (0x%s...)\n", senderWallet.Name, senderWallet.Address[:16])
+	fmt.Printf("Sender  : %s [%s] (0x%s...)\n", senderWallet.Name, cliKeyTypeShort(senderWallet.EffectiveKeyType()), senderWallet.Address[:16])
 	fmt.Printf("Receiver: 0x%s\n", receiverStr)
 	fmt.Printf("Amount  : %.8f GO\n", amountGO)
-	fmt.Printf("Fee     : %.8f GO\n", float64(fee)/100_000_000.0)
+	fmt.Printf("Fee     : %.8f GO (%d VNT)\n", float64(fee)/1e8, fee)
+	if creationFee > 0 {
+		fmt.Printf("New Acc : %.8f GO (%d VNT)\n", float64(creationFee)/1e8, creationFee)
+	}
 	fmt.Printf("Nonce   : %d\n", accResp.Nonce)
 	fmt.Println("-------------------------------------------")
 	fmt.Print("👉 Confirm transaction? [y/N]: ")
-	if !scanner.Scan() { return }
+	if !scanner.Scan() {
+		return
+	}
 	confirm := strings.ToLower(strings.TrimSpace(scanner.Text()))
 	if confirm != "y" && confirm != "yes" {
 		color.Yellow("🛑 Transaction cancelled.")
 		return
 	}
 
-	// 6. Sign and broadcast transaction
+	// 7. Sign and broadcast transaction (V1 Ed25519 or V2 NIST FIPS 204 ML-DSA-65)
 	tx := &pb_block.Transaction{
-		Version:         1,
+		Version:         txVersion,
 		Sender:          &pb_block.Address{Value: senderAddrBytes},
 		Receiver:        &pb_block.Address{Value: receiverAddrBytes},
 		Amount:          vntAmount,
@@ -444,13 +761,23 @@ func handleGuidedSend(client pb_block.BlockchainServiceClient, wm *internal.Wall
 		Nonce:           accResp.Nonce,
 		Timestamp:       uint64(time.Now().Unix()),
 		RecentBlockHash: recentHash,
-		ChainId:         25062025, // YonaCode Mainnet
+		ChainId:         25062025,
+		SenderPubkey:    senderPubkey,
 	}
 
-	privKey := ed25519.NewKeyFromSeed(seed[:32])
-	signingHash := node_p2p.GetSigningHash(tx)
-	signature := ed25519.Sign(privKey, signingHash)
-	tx.Signature = &pb_block.Signature{Value: signature}
+	signingHash := node_p2p.GetSigningHashNative(tx)
+	if txVersion == 2 {
+		_, sigBytes, err := node_p2p.SignMLDSA65Deterministic(seed[:32], signingHash)
+		if err != nil {
+			color.Red("❌ ML-DSA-65 signing failed: %v", err)
+			return
+		}
+		tx.Signature = &pb_block.Signature{Value: sigBytes}
+	} else {
+		privKey := ed25519.NewKeyFromSeed(seed[:32])
+		signature := ed25519.Sign(privKey, signingHash)
+		tx.Signature = &pb_block.Signature{Value: signature}
+	}
 
 	color.Yellow("📡 Broadcasting transaction to P2P network...")
 	ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)

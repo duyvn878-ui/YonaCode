@@ -42,9 +42,29 @@ const ExchangeView: React.FC<ExchangeViewProps> = ({ address: currentAddress, ba
   // Lấy danh sách ví nội bộ để người dùng có thể chọn nhanh làm địa chỉ Sàn
   const [wallets, setWallets] = useState<any[]>([]);
 
+  const selectedSenderWallet = wallets.find(
+    (w) => (w.address || '').toLowerCase().replace(/^0x/, '') === (sender || '').toLowerCase().replace(/^0x/, '')
+  );
+  const isQuantumSender = selectedSenderWallet?.key_type === 'mldsa65';
+  const feeMult = isQuantumSender ? 3 : 1;
+
   useEffect(() => {
     api.getWallets().then(setWallets).catch(console.warn);
   }, []);
+
+  useEffect(() => {
+    setBatchTxs((prev) =>
+      prev.map((item) => {
+        if (isQuantumSender && item.base_fee <= 1000 && (item.base_fee === 250 || item.base_fee === 500 || item.base_fee === 1000)) {
+          return { ...item, base_fee: item.base_fee * 3 };
+        }
+        if (!isQuantumSender && (item.base_fee === 750 || item.base_fee === 1500 || item.base_fee === 3000)) {
+          return { ...item, base_fee: Math.round(item.base_fee / 3) };
+        }
+        return item;
+      })
+    );
+  }, [isQuantumSender]);
 
   const refreshAccountInfo = async (addr: string) => {
     if (!addr) return;
@@ -67,7 +87,7 @@ const ExchangeView: React.FC<ExchangeViewProps> = ({ address: currentAddress, ba
 
   const handleAddTx = () => {
     if (batchTxs.length >= 2500) return;
-    setBatchTxs(prev => [...prev, { receiver: '', amount: '0.00001', base_fee: 250 }]);
+    setBatchTxs(prev => [...prev, { receiver: '', amount: '0.00001', base_fee: 250 * feeMult }]);
   };
 
   const handleRemoveTx = (index: number) => {
@@ -85,9 +105,9 @@ const ExchangeView: React.FC<ExchangeViewProps> = ({ address: currentAddress, ba
   const generateDemoTxs = () => {
     // Sinh nhanh 3 giao dịch demo tới ví Zero
     const demo = [
-      { receiver: '0000000000000000000000000000000000000000000000000000000000000000', amount: '0.00005000', base_fee: 250 },
-      { receiver: '0000000000000000000000000000000000000000000000000000000000000000', amount: '0.00012000', base_fee: 500 },
-      { receiver: '0000000000000000000000000000000000000000000000000000000000000000', amount: '0.00008500', base_fee: 250 },
+      { receiver: '0000000000000000000000000000000000000000000000000000000000000000', amount: '0.00005000', base_fee: 250 * feeMult },
+      { receiver: '0000000000000000000000000000000000000000000000000000000000000000', amount: '0.00012000', base_fee: 500 * feeMult },
+      { receiver: '0000000000000000000000000000000000000000000000000000000000000000', amount: '0.00008500', base_fee: 250 * feeMult },
     ];
     setBatchTxs(demo);
     setSeqNum(prev => prev + 1);
@@ -328,9 +348,9 @@ func main() {
                     onChange={(e) => setSender(e.target.value)}
                     className="w-full bg-white/[0.02] border border-white/10 rounded-xl px-4 py-3 text-xs font-mono text-white focus:outline-none focus:border-accent-blue/40"
                   >
-                    {wallets.map((w, idx) => (
+                    {wallets.map((w) => (
                       <option key={w.address} value={w.address} className="bg-black text-white font-mono">
-                        {w.name} (0x{w.address.slice(0, 8)}... - Bal: {(w.balance / 1e8).toFixed(4)} GO)
+                        {w.name} [{w.key_type === 'mldsa65' ? 'PQC-V2' : 'V1'}] (0x{w.address.slice(0, 8)}...)
                       </option>
                     ))}
                     {wallets.length === 0 && (
@@ -482,9 +502,9 @@ func main() {
                             onChange={(e) => handleTxChange(idx, 'base_fee', Number(e.target.value))}
                             className="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-2 text-[10px] text-white focus:outline-none focus:border-accent-blue/40"
                           >
-                            <option value={250}>STANDARD (250)</option>
-                            <option value={500}>PRIORITY (500)</option>
-                            <option value={1000}>SUPERCHARGE (1000)</option>
+                            <option value={250 * feeMult}>STANDARD ({250 * feeMult})</option>
+                            <option value={500 * feeMult}>PRIORITY ({500 * feeMult})</option>
+                            <option value={1000 * feeMult}>VIP ({1000 * feeMult})</option>
                           </select>
                         </div>
 

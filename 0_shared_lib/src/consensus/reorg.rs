@@ -108,27 +108,49 @@ pub fn process_chain(req: SyncChainRequest, is_syncing: bool, deadline: u64) -> 
 
     // [VANGUARD-PRE-VALIDATION] PHA 0: XÁC THỰC CHỮ KÝ GIAO DỊCH SONG SONG CHO TOÀN BỘ CHÙM KHỐI MỚI
     // Chống "Bom Chữ Ký" (Signature Bomb DoS) từ peer độc hại trước khi tiến hành sửa đổi DB.
+    // Hỗ trợ đồng bộ cả giao dịch V1 (Ed25519 - 64B) và V2 Kháng Lượng Tử (ML-DSA-65 - 3309B, sẽ kích hoạt
+    // khi sẵn sàng cho việc fork mạng lưới để tích hợp lượng tử).
     for (b, _) in &blocks {
+        let block_h = b.header.as_ref().map(|h| h.height).unwrap_or(0);
         if let Some(body) = &b.body {
             let pre_validated: Vec<Result<(), String>> = body.transactions.par_iter().enumerate().map(|(idx, tx)| {
-                if tx.amount == 0 { return Ok(()); } // Bỏ qua coinbase
+                if idx == 0 || tx.amount == 0 {
+                    if !tx.sender_pubkey.is_empty() {
+                        return Err(format!("Coinbase transaction must not contain sender_pubkey at TX #{} in block #{}", idx, block_h));
+                    }
+                    return Ok(());
+                } // Bỏ qua coinbase
+
+                match tx.version {
+                    1 => {}
+                    2 => {
+                        if !crate::crypto_primitives::is_pqc_active(block_h) {
+                            return Err(format!(
+                                "PQC Transaction (Version 2) chưa được kích hoạt tại khối #{} (sẽ kích hoạt khi sẵn sàng fork mạng lưới để tích hợp lượng tử)",
+                                block_h
+                            ));
+                        }
+                    }
+                    v => {
+                        return Err(format!("Unsupported transaction version {} at TX #{} in block #{}", v, idx, block_h));
+                    }
+                }
+
+                if !crate::fee_logic::is_valid_fee_for_version(tx.fee, tx.version) {
+                    return Err(format!(
+                        "Invalid fee ({} VNT) for TX version {} at TX #{} in block #{}",
+                        tx.fee, tx.version, idx, block_h
+                    ));
+                }
+
                 let sender_bytes = tx.sender.as_ref().map(|s| s.value.clone()).unwrap_or_default();
                 if sender_bytes.len() != 32 { return Err("Invalid sender address length".to_string()); }
                 let mut s_addr = [0u8; 32]; s_addr.copy_from_slice(&sender_bytes);
-                
-                let sig_bytes = if let Some(sig) = &tx.signature {
-                    if sig.value.len() != 64 { return Err("Invalid signature length".to_string()); }
-                    let mut b = [0u8; 64]; b.copy_from_slice(&sig.value);
-                    b
-                } else {
-                    return Err("Missing signature".to_string());
-                };
 
                 let tx_signing_hash = crate::crypto_primitives::calculate_signing_hash(tx);
 
-                if !crate::crypto_primitives::verify_ed25519_signature(&s_addr, &tx_signing_hash, &sig_bytes) {
-                    let block_h = b.header.as_ref().map(|h| h.height).unwrap_or(0);
-                    return Err(format!("Invalid signature in transaction #{} at block height {}", idx, block_h));
+                if let Err(sig_err) = crate::crypto_primitives::verify_transaction_signature_by_version(tx, &s_addr, &tx_signing_hash) {
+                    return Err(format!("{} in transaction #{} at block height {}", sig_err, idx, block_h));
                 }
                 Ok(())
             }).collect();
@@ -878,5 +900,441 @@ pub fn process_chain(req: SyncChainRequest, is_syncing: bool, deadline: u64) -> 
         error_msg: "".into(),
         missing_parent_hash: "".into(),
         instruction: create_cmd(sync_instruction::Strategy::Continue, 0, 0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state_manager::{StateManager, GLOBAL_STATE_MANAGER};
+    use crate::proto::block::{Block, BlockHeader, BlockBody};
+    use crate::proto::transaction::Transaction;
+    use crate::proto::common::{Address, Signature, Hash};
+    use crate::proto::consensus::SyncChainRequest;
+    use primitive_types::U256;
+    use tempfile::tempdir;
+    use prost::Message;
+    use std::sync::{Arc, OnceLock};
+    use ed25519_dalek::{Signer, SigningKey};
+
+    static TEST_MGR_HOLDER: OnceLock<(Arc<StateManager>, tempfile::TempDir)> = OnceLock::new();
+
+    fn get_test_mgr() -> Arc<StateManager> {
+        if let Some(existing) = crate::state_manager::get_state_manager() {
+            return existing;
+        }
+        let (mgr, _) = TEST_MGR_HOLDER.get_or_init(|| {
+            let tmp_dir = tempdir().unwrap();
+            let db_path = tmp_dir.path().to_str().unwrap().to_string();
+            let mgr = StateManager::try_new(db_path).expect("Khởi tạo StateManager test thất bại");
+            let _ = GLOBAL_STATE_MANAGER.set(mgr.clone());
+            (mgr, tmp_dir)
+        });
+        mgr.clone()
+    }
+
+    fn clean_test_db(mgr: &StateManager) {
+        let cfs = [
+            "default",
+            crate::state_manager::CF_JMT,
+            crate::state_manager::CF_ACC,
+            crate::state_manager::CF_META,
+            crate::state_manager::CF_RECEIPTS,
+            crate::state_manager::CF_BLOCKS,
+            crate::state_manager::CF_BLOCK_BODIES,
+            crate::state_manager::CF_BLOCK_TXS,
+            crate::state_manager::CF_TOUCHED_ACCS,
+            crate::state_manager::CF_HEADERS,
+            crate::state_manager::CF_COINBASE,
+            crate::state_manager::CF_SMT_NODES,
+            crate::state_manager::CF_ACC_HISTORY,
+            crate::state_manager::CF_MEMPOOL,
+            crate::state_manager::CF_TX_INDEX,
+            crate::state_manager::CF_ACC_SYNC_STAGING,
+            crate::state_manager::CF_REORG_BACKUP,
+            crate::state_manager::CF_KEYHASH_TO_ADDR,
+        ];
+
+        for cf_name in &cfs {
+            if let Some(cf) = mgr.db.cf_handle(cf_name) {
+                let mut batch = rocksdb::WriteBatch::default();
+                let iter = mgr.db.iterator_cf(cf, rocksdb::IteratorMode::Start);
+                for item in iter {
+                    if let Ok((k, _)) = item {
+                        batch.delete_cf(cf, k);
+                    }
+                }
+                let _ = mgr.db.write(batch);
+            }
+        }
+        mgr.current_version.store(0, std::sync::atomic::Ordering::SeqCst);
+        mgr.actual_total_supply.store(0, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut cache) = crate::state_manager::RECENT_HASHES_CACHE.write() {
+            cache.clear();
+        }
+    }
+
+    fn calculate_header_hash(h: &BlockHeader) -> Vec<u8> {
+        let parent = h.parent_hash.as_ref().map(|p| p.value.as_slice()).unwrap_or(&[0u8; 32]);
+        let tx_root = h.tx_root.as_ref().map(|r| r.value.as_slice()).unwrap_or(&[0u8; 32]);
+        let packed = crate::genz_pow::pack_header_v112(h.height, parent, h.timestamp, tx_root, &h.difficulty);
+        crate::crypto_primitives::calculate_blake3_hash(packed.to_vec(), h.height).to_vec()
+    }
+
+    fn create_test_block(
+        height: u64,
+        parent_hash: Vec<u8>,
+        difficulty: Vec<u8>,
+        weight: U256,
+        state_root: Vec<u8>,
+        txs: Vec<Transaction>,
+    ) -> Block {
+        let mut weight_bytes = [0u8; 32];
+        weight.to_little_endian(&mut weight_bytes);
+
+        // Tính TxRoot
+        let tx_hashes: Vec<[u8; 32]> = txs.iter().map(|tx| {
+            let tx_raw = tx.encode_to_vec();
+            let h = crate::calculate_tx_hash(tx_raw, 0);
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&h[..32]);
+            arr
+        }).collect();
+        let tx_root = crate::merkle::calculate_merkle_root(tx_hashes).to_vec();
+
+        let header = BlockHeader {
+            height,
+            parent_hash: Some(Hash { value: parent_hash }),
+            timestamp: 1000 + height * 75,
+            tx_root: Some(Hash { value: tx_root }),
+            difficulty,
+            absolute_weight: weight_bytes.to_vec(),
+            nonce: 0,
+            miner_address: Some(Address { value: vec![0u8; 32] }),
+            state_root: Some(Hash { value: state_root }),
+            ..Default::default()
+        };
+
+        Block {
+            header: Some(header),
+            body: Some(BlockBody { transactions: txs }),
+        }
+    }
+
+    fn commit_block_to_db(mgr: &StateManager, block: &Block) -> [u8; 32] {
+        let header = block.header.as_ref().unwrap();
+        let header_hash = calculate_header_hash(header);
+        let mut hash_arr = [0u8; 32];
+        hash_arr.copy_from_slice(&header_hash);
+
+        let header_raw = header.encode_to_vec();
+        let body_raw = block.body.as_ref().unwrap().encode_to_vec();
+
+        mgr.put_block_hash(header.height, &hash_arr);
+        mgr.put_header(&hash_arr, header_raw);
+        mgr.put_block_body(&hash_arr, body_raw);
+
+        hash_arr
+    }
+
+    fn create_signed_tx(signing_key: &SigningKey, nonce: u64, amount: u64, fee: u64) -> Transaction {
+        let vk = signing_key.verifying_key();
+        let mut tx = Transaction {
+            version: 1,
+            sender: Some(Address { value: vk.as_bytes().to_vec() }),
+            receiver: Some(Address { value: vec![2u8; 32] }),
+            amount,
+            fee,
+            nonce,
+            timestamp: 1700000000,
+            recent_block_hash: vec![0u8; 32],
+            chain_id: 25062025,
+            signature: None,
+            sender_pubkey: Vec::new(),
+        };
+
+        let signing_hash = crate::crypto_primitives::calculate_signing_hash(&tx);
+        let sig = signing_key.sign(&signing_hash);
+        tx.signature = Some(Signature { value: sig.to_bytes().to_vec() });
+        tx
+    }
+
+    fn create_coinbase_tx() -> Transaction {
+        Transaction {
+            version: 1,
+            sender: None,
+            receiver: Some(Address { value: vec![0u8; 32] }),
+            amount: 0,
+            fee: 0,
+            nonce: 0,
+            timestamp: 1700000000,
+            recent_block_hash: vec![0u8; 32],
+            chain_id: 25062025,
+            signature: None,
+            sender_pubkey: Vec::new(),
+        }
+    }
+
+    /// 1. Kiểm thử trích xuất giao dịch mồ côi (Orphaned TX Extraction) khi Reorg
+    /// Khi nhánh rẽ thành công, toàn bộ giao dịch ở chuỗi cũ không có trong chuỗi mới
+    /// phải được trích xuất sạch sẽ vào orphaned_tx_hashes / orphaned_txs_raw để chuyển giao cho Go.
+    #[test]
+    fn test_rust_reorg_orphaned_tx_extraction() {
+        let _guard = crate::TEST_DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("YONA_BYPASS_POW_SECURE_KEY", "2026-07-30_REORG_UNIT_TEST_BYPASS");
+
+        let mgr = get_test_mgr();
+        clean_test_db(&mgr);
+
+        let min_diff = *crate::difficulty_logic::MIN_DIFFICULTY;
+        let mut diff_bytes = vec![0u8; 32];
+        min_diff.to_little_endian(&mut diff_bytes);
+
+        // Khởi tạo Genesis Block (Height 0)
+        let genesis_cb = create_coinbase_tx();
+        let genesis_root = mgr.consolidate_smt_batch(vec![], 0);
+        let genesis_block = create_test_block(0, vec![0; 32], diff_bytes.clone(), min_diff, genesis_root.to_vec(), vec![genesis_cb]);
+        let genesis_hash = commit_block_to_db(&mgr, &genesis_block);
+        mgr.current_version.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        // Khối 1 (Chung cho cả hai nhánh)
+        let cb1 = create_coinbase_tx();
+        let body1 = BlockBody { transactions: vec![cb1.clone()] }.encode_to_vec();
+        let (payload1, _, _) = crate::execute_block_internal(body1.clone(), vec![0; 32], genesis_hash.to_vec(), 1, false).unwrap();
+        let current_weight = min_diff * 2;
+        let block1 = create_test_block(1, genesis_hash.to_vec(), diff_bytes.clone(), current_weight, payload1.final_root.to_vec(), vec![cb1]);
+        let h1_hash = commit_block_to_db(&mgr, &block1);
+        let mut w1_bytes = [0u8; 32];
+        current_weight.to_little_endian(&mut w1_bytes);
+        mgr.commit_block_atomic(1, &h1_hash, block1.header.unwrap().encode_to_vec(), body1, payload1.tx_hashes, payload1.touched_accs, payload1.state_batch, payload1.actual_total_supply, payload1.actual_total_supply, w1_bytes.to_vec());
+
+        // --- BƯỚC A: TẠO CÁC KHỐI NHÁNH MỚI (Khối 2' và Khối 3', không chứa tx1) ---
+        // Khối 2'
+        let fork_cb2 = create_coinbase_tx();
+        let fork_body2 = BlockBody { transactions: vec![fork_cb2.clone()] }.encode_to_vec();
+        let (fork_payload2, _, _) = crate::execute_block_internal(fork_body2.clone(), vec![0; 32], h1_hash.to_vec(), 2, false).unwrap();
+        let fork_w2 = min_diff * 3;
+        let fork_block2 = create_test_block(2, h1_hash.to_vec(), diff_bytes.clone(), fork_w2, fork_payload2.final_root.to_vec(), vec![fork_cb2.clone()]);
+        let fork_b2_hash = calculate_header_hash(fork_block2.header.as_ref().unwrap());
+
+        // Commit tạm Khối 2' để tính StateRoot cho Khối 3'
+        let mut fw2_bytes = [0u8; 32];
+        fork_w2.to_little_endian(&mut fw2_bytes);
+        let mut b2_hash_arr = [0u8; 32];
+        b2_hash_arr.copy_from_slice(&fork_b2_hash);
+        mgr.commit_block_atomic(2, &b2_hash_arr, fork_block2.header.as_ref().unwrap().encode_to_vec(), fork_body2, fork_payload2.tx_hashes, fork_payload2.touched_accs, fork_payload2.state_batch, fork_payload2.actual_total_supply, fork_payload2.actual_total_supply, fw2_bytes.to_vec());
+
+        // Khối 3'
+        let fork_cb3 = create_coinbase_tx();
+        let fork_body3 = BlockBody { transactions: vec![fork_cb3.clone()] }.encode_to_vec();
+        let (fork_payload3, _, _) = crate::execute_block_internal(fork_body3.clone(), vec![0; 32], fork_b2_hash.clone(), 3, false).unwrap();
+        let fork_w3 = min_diff * 4;
+        let fork_block3 = create_test_block(3, fork_b2_hash.clone(), diff_bytes.clone(), fork_w3, fork_payload3.final_root.to_vec(), vec![fork_cb3]);
+
+        // Rollback DB về Khối 1 để thiết lập Chuỗi chính
+        mgr.rollback_state(2, 1).unwrap();
+
+        // --- BƯỚC B: THIẾT LẬP CHUỖI CHÍNH (Khối 2 chứa tx1 của Alice) ---
+        let alice_key = SigningKey::from_bytes(&[7u8; 32]);
+        let tx1 = create_signed_tx(&alice_key, 0, 1000, 250);
+        let tx1_raw = tx1.encode_to_vec();
+        let tx1_hash = crate::calculate_tx_hash(tx1_raw.clone(), 0);
+
+        // Nạp số dư cho Alice tại Khối 1
+        let mut alice_addr_arr = [0u8; 32];
+        alice_addr_arr.copy_from_slice(alice_key.verifying_key().as_bytes());
+        let cf_acc = mgr.db.cf_handle(crate::state_manager::CF_ACC).unwrap();
+        let alice_state = crate::state_manager::AccountState { btc_z: 1_000_000, nonce: 0, ..Default::default() };
+        let alice_raw = borsh::to_vec(&alice_state).unwrap();
+        mgr.db.put_cf(cf_acc, &alice_addr_arr, alice_raw).unwrap();
+
+        // Khối 2 (Main Chain)
+        let cb2 = create_coinbase_tx();
+        let body2 = BlockBody { transactions: vec![cb2.clone(), tx1.clone()] }.encode_to_vec();
+        let (payload2, _, _) = crate::execute_block_internal(body2.clone(), vec![0; 32], h1_hash.to_vec(), 2, false).unwrap();
+        let main_w2 = min_diff * 3;
+        let block2 = create_test_block(2, h1_hash.to_vec(), diff_bytes.clone(), main_w2, payload2.final_root.to_vec(), vec![cb2, tx1.clone()]);
+        let h2_hash = commit_block_to_db(&mgr, &block2);
+        let mut mw2_bytes = [0u8; 32];
+        main_w2.to_little_endian(&mut mw2_bytes);
+        mgr.commit_block_atomic(2, &h2_hash, block2.header.unwrap().encode_to_vec(), body2, payload2.tx_hashes, payload2.touched_accs, payload2.state_batch, payload2.actual_total_supply, payload2.actual_total_supply, mw2_bytes.to_vec());
+
+        assert_eq!(mgr.get_current_version(), 2);
+
+        // --- BƯỚC C: GỬI NHÁNH MỚI (Khối 2' và Khối 3') VÀO process_chain ---
+        let req = SyncChainRequest {
+            blocks_raw: vec![fork_block2.encode_to_vec(), fork_block3.encode_to_vec()],
+        };
+
+        let resp = process_chain(req, false, 0);
+
+        println!("DEBUG REORG TEST - status: {}, error_msg: {}", resp.status, resp.error_msg);
+        assert_eq!(resp.status, 1, "Reorg phải thành công với Status 1 (REORG_SUCCESS)");
+        assert_eq!(resp.new_height, 3, "Đỉnh mới phải là cao độ 3");
+        assert_eq!(resp.fork_point, 1, "Điểm rẽ nhánh phải là cao độ 1");
+
+        // Xác thực trích xuất đúng Orphaned TX của chuỗi cũ để giao cho Go
+        assert_eq!(resp.orphaned_tx_hashes.len(), 1, "Phải trích xuất đúng 1 giao dịch mồ côi");
+        assert_eq!(resp.orphaned_tx_hashes[0], tx1_hash, "Hash của giao dịch mồ côi phải khớp với tx1");
+        assert_eq!(resp.orphaned_txs_raw.len(), 1, "Dữ liệu thô của giao dịch mồ côi phải có 1 mục");
+        assert_eq!(resp.orphaned_txs_raw[0], tx1_raw, "Raw bytes của giao dịch mồ côi phải khớp 100%");
+    }
+
+    /// 2. Kiểm thử chuỗi nhánh nhẹ hơn hoặc bằng bị bỏ qua (Status 0) mà không gây hỏng State
+    #[test]
+    fn test_rust_reorg_lighter_sidechain_ignored() {
+        let _guard = crate::TEST_DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("YONA_BYPASS_POW_SECURE_KEY", "2026-07-30_REORG_UNIT_TEST_BYPASS");
+
+        let mgr = get_test_mgr();
+        clean_test_db(&mgr);
+
+        let min_diff = *crate::difficulty_logic::MIN_DIFFICULTY;
+        let mut diff_bytes = vec![0u8; 32];
+        min_diff.to_little_endian(&mut diff_bytes);
+
+        // Genesis Block
+        let genesis_cb = create_coinbase_tx();
+        let genesis_root = mgr.consolidate_smt_batch(vec![], 0);
+        let genesis_block = create_test_block(0, vec![0; 32], diff_bytes.clone(), min_diff, genesis_root.to_vec(), vec![genesis_cb]);
+        let genesis_hash = commit_block_to_db(&mgr, &genesis_block);
+        mgr.current_version.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        // Khối 1 và Khối 2 (Main Chain)
+        let mut parent = genesis_hash.to_vec();
+        let mut current_weight = min_diff;
+        for h in 1..=2 {
+            let cb = create_coinbase_tx();
+            let body = BlockBody { transactions: vec![cb.clone()] }.encode_to_vec();
+            let (payload, _, _) = crate::execute_block_internal(body.clone(), vec![0; 32], parent.clone(), h, false).unwrap();
+            current_weight = current_weight + min_diff;
+            let block = create_test_block(h, parent.clone(), diff_bytes.clone(), current_weight, payload.final_root.to_vec(), vec![cb]);
+            let hash = commit_block_to_db(&mgr, &block);
+            let mut w_bytes = [0u8; 32];
+            current_weight.to_little_endian(&mut w_bytes);
+            mgr.commit_block_atomic(h, &hash, block.header.unwrap().encode_to_vec(), body, payload.tx_hashes, payload.touched_accs, payload.state_batch, payload.actual_total_supply, payload.actual_total_supply, w_bytes.to_vec());
+            parent = hash.to_vec();
+        }
+
+        assert_eq!(mgr.get_current_version(), 2);
+
+        // Nhánh mới rẽ từ Khối 1 lên Khối 2' cùng độ khó min_diff (hợp lệ DAA)
+        // new_chain_weight = fork_point_weight (2 * min_diff) + min_diff = 3 * min_diff
+        // current_weight = 3 * min_diff
+        // Vì new_chain_weight <= current_weight -> Trả về Status 0 (Bỏ qua nhưng không ban)
+        let h1_hash = mgr.get_block_hash(1).unwrap().to_vec();
+        let fork_cb = create_coinbase_tx();
+        let fork_body2 = BlockBody { transactions: vec![fork_cb.clone()] }.encode_to_vec();
+        let (fork_payload2, _, _) = crate::execute_block_internal(fork_body2.clone(), vec![0; 32], h1_hash.clone(), 2, false).unwrap();
+        let fork_block2 = create_test_block(2, h1_hash, diff_bytes.clone(), min_diff * 3, fork_payload2.final_root.to_vec(), vec![fork_cb]);
+
+        let req = SyncChainRequest {
+            blocks_raw: vec![fork_block2.encode_to_vec()],
+        };
+
+        let resp = process_chain(req, false, 0);
+        println!("DEBUG LIGHTER TEST - status: {}, error_msg: {}", resp.status, resp.error_msg);
+        assert_eq!(resp.status, 0, "Chuỗi nhẹ hơn hoặc bằng phải trả về status 0 (ACCEPTED / IGNORED)");
+        assert_eq!(mgr.get_current_version(), 2, "Chiều cao chuỗi chính không được thay đổi");
+    }
+
+    /// 3. Kiểm thử phát hiện chuỗi mồ côi (Missing Parent -> Status 3)
+    #[test]
+    fn test_rust_reorg_missing_parent_orphan() {
+        let _guard = crate::TEST_DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("YONA_BYPASS_POW_SECURE_KEY", "2026-07-30_REORG_UNIT_TEST_BYPASS");
+
+        let mgr = get_test_mgr();
+        clean_test_db(&mgr);
+
+        let min_diff = *crate::difficulty_logic::MIN_DIFFICULTY;
+        let mut diff_bytes = vec![0u8; 32];
+        min_diff.to_little_endian(&mut diff_bytes);
+
+        // Genesis Block
+        let genesis_cb = create_coinbase_tx();
+        let genesis_root = mgr.consolidate_smt_batch(vec![], 0);
+        let genesis_block = create_test_block(0, vec![0; 32], diff_bytes.clone(), min_diff, genesis_root.to_vec(), vec![genesis_cb]);
+        commit_block_to_db(&mgr, &genesis_block);
+
+        // Khối gửi sang trỏ về parent_hash ngẫu nhiên không có trong DB
+        let fake_parent = vec![0xEEu8; 32];
+        let orphan_block = create_test_block(10, fake_parent.clone(), diff_bytes.clone(), min_diff * 10, vec![0; 32], vec![create_coinbase_tx()]);
+
+        let req = SyncChainRequest {
+            blocks_raw: vec![orphan_block.encode_to_vec()],
+        };
+
+        let resp = process_chain(req, false, 0);
+        println!("DEBUG ORPHAN TEST - status: {}, error_msg: {}", resp.status, resp.error_msg);
+        assert_eq!(resp.status, 3, "Khối thiếu cha phải trả về status 3 (ORPHAN)");
+        assert_eq!(resp.missing_parent_hash, hex::encode(&fake_parent), "missing_parent_hash phải khớp với parent_hash bị thiếu");
+    }
+
+    /// 4. Kiểm thử phục hồi thực tại cũ (Vanguard Recovery) khi khối trong chuỗi mới có độc
+    #[test]
+    fn test_rust_reorg_malicious_block_atomic_rollback() {
+        let _guard = crate::TEST_DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("YONA_BYPASS_POW_SECURE_KEY", "2026-07-30_REORG_UNIT_TEST_BYPASS");
+
+        let mgr = get_test_mgr();
+        clean_test_db(&mgr);
+
+        let min_diff = *crate::difficulty_logic::MIN_DIFFICULTY;
+        let mut diff_bytes = vec![0u8; 32];
+        min_diff.to_little_endian(&mut diff_bytes);
+
+        // Genesis Block
+        let genesis_cb = create_coinbase_tx();
+        let genesis_root = mgr.consolidate_smt_batch(vec![], 0);
+        let genesis_block = create_test_block(0, vec![0; 32], diff_bytes.clone(), min_diff, genesis_root.to_vec(), vec![genesis_cb]);
+        let genesis_hash = commit_block_to_db(&mgr, &genesis_block);
+        mgr.current_version.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        // Khối 1 và Khối 2 (Main Chain)
+        let mut parent = genesis_hash.to_vec();
+        let mut current_weight = min_diff;
+        for h in 1..=2 {
+            let cb = create_coinbase_tx();
+            let body = BlockBody { transactions: vec![cb.clone()] }.encode_to_vec();
+            let (payload, _, _) = crate::execute_block_internal(body.clone(), vec![0; 32], parent.clone(), h, false).unwrap();
+            current_weight = current_weight + min_diff;
+            let block = create_test_block(h, parent.clone(), diff_bytes.clone(), current_weight, payload.final_root.to_vec(), vec![cb]);
+            let hash = commit_block_to_db(&mgr, &block);
+            let mut w_bytes = [0u8; 32];
+            current_weight.to_little_endian(&mut w_bytes);
+            mgr.commit_block_atomic(h, &hash, block.header.unwrap().encode_to_vec(), body, payload.tx_hashes, payload.touched_accs, payload.state_batch, payload.actual_total_supply, payload.actual_total_supply, w_bytes.to_vec());
+            parent = hash.to_vec();
+        }
+
+        let original_tip_hash = mgr.get_block_hash(2).unwrap();
+
+        // Nhánh mới: Khối 2' hợp lệ, nhưng Khối 3' cố tình gán sai State Root (Độc hại)
+        let h1_hash = mgr.get_block_hash(1).unwrap().to_vec();
+
+        // Khối 2' (hợp lệ, diff chuẩn min_diff để pass DAA)
+        let fork_cb2 = create_coinbase_tx();
+        let fork_body2 = BlockBody { transactions: vec![fork_cb2.clone()] }.encode_to_vec();
+        let (fork_payload2, _, _) = crate::execute_block_internal(fork_body2.clone(), vec![0; 32], h1_hash.clone(), 2, false).unwrap();
+        let fork_w2 = min_diff * 3;
+        let fork_block2 = create_test_block(2, h1_hash.clone(), diff_bytes.clone(), fork_w2, fork_payload2.final_root.to_vec(), vec![fork_cb2.clone()]);
+        let fork_b2_hash = calculate_header_hash(fork_block2.header.as_ref().unwrap());
+
+        // Khối 3' (độc hại: gán state_root sai lệch [0xFF; 32], trọng số 4 * min_diff nặng hơn chuỗi chính)
+        let fork_cb3 = create_coinbase_tx();
+        let fork_w3 = min_diff * 4;
+        let bad_block3 = create_test_block(3, fork_b2_hash.clone(), diff_bytes.clone(), fork_w3, vec![0xFFu8; 32], vec![fork_cb3]);
+
+        let req = SyncChainRequest {
+            blocks_raw: vec![fork_block2.encode_to_vec(), bad_block3.encode_to_vec()],
+        };
+
+        let resp = process_chain(req, false, 0);
+        println!("DEBUG MALICIOUS TEST - status: {}, error_msg: {}", resp.status, resp.error_msg);
+
+        // Kỳ vọng: Phát hiện lệch state root, từ chối và phục hồi thực tại cũ
+        assert!(resp.status == 2 || resp.status == 4, "Khối lệch state root phải bị từ chối với status 2 hoặc 4");
+        assert_eq!(mgr.get_current_version(), 2, "Node phải phục hồi về đỉnh cũ #2");
+        assert_eq!(mgr.get_block_hash(2).unwrap(), original_tip_hash, "Hash của đỉnh cũ #2 phải được bảo toàn nguyên vẹn 100%");
     }
 }

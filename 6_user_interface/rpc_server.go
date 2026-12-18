@@ -42,6 +42,7 @@ import (
 	"btc_genz/2_miner_core/go_bridge"
 	node_p2p "btc_genz/5_node_p2p"
 	"btc_genz/6_user_interface/audit"
+	"btc_genz/6_user_interface/i18n"
 	"btc_genz/6_user_interface/internal"
 	mining_pool "btc_genz/9_mining_pool"
 	pb_block "btc_genz/proto"
@@ -111,6 +112,7 @@ type TrackedTx struct {
 	ErrorMessage  string `json:"error_message"` // Thông điệp lỗi chi tiết (nếu có)
 	PrevBalance   uint64 `json:"prev_balance"`  // [V37.1] Số dư TRƯỚC khi thực hiện
 	PostBalance   uint64 `json:"post_balance"`  // [V37] Số dư SAU khi thực hiện (Snapshot)
+	Version       uint64 `json:"version,omitempty"`
 }
 
 // MinerStats: Thống kê hashrate ước tính cho từng địa chỉ ví thợ đào
@@ -141,6 +143,7 @@ type TxResponse struct {
 	ReceiverPrev  uint64 `json:"receiver_prev,omitempty"`
 	ReceiverPost  uint64 `json:"receiver_post,omitempty"`
 	Nonce         uint64 `json:"nonce"`
+	Version       uint64 `json:"version,omitempty"`
 }
 
 // seedCacheEntry lưu trữ seed trong RAM kèm thời gian hết hạn TTL để dọn dẹp tự động
@@ -240,6 +243,7 @@ type RPCServer struct {
 
 	historyWriteChan chan struct{}
 	dbPath           string // [V1.1] Đường dẫn dữ liệu động
+	ledgerImport     *LedgerImportManager // Bộ quản lý nhập dữ liệu sổ cái thủ công & nạp nóng
 
 	// [VANGUARD-CACHE] Bộ nhớ đệm 200 khối gần nhất để tránh nghẽn RPC khi F5
 	recentBlocksCache   []interface{}
@@ -303,6 +307,7 @@ func NewRPCServer(br *go_bridge.Bridge, netMgr *node_p2p.NetworkManager, port in
 		newBlockCond:       sync.NewCond(&sync.Mutex{}), // [MINER-LONG-POLL]
 		historyWriteChan:   make(chan struct{}, 1),
 		dbPath:             filepath.Clean(app.dbPath), // [V1.65 PORTABLE] Chuẩn hóa đường dẫn để hoạt động trên mọi máy
+		ledgerImport:       NewLedgerImportManager(filepath.Clean(app.dbPath)),
 		rateLimiters:       make(map[string]*tokenBucket),
 		seedCache:          make(map[string]seedCacheEntry),
 		balanceCache:       make(map[string]uint64),
@@ -399,36 +404,29 @@ func NewRPCServer(br *go_bridge.Bridge, netMgr *node_p2p.NetworkManager, port in
 							continue
 						}
 						tracked.Status = res.StatusCode
-						tracked.ErrorMessage = res.ErrorMsg
+						errMsg := strings.TrimSpace(res.ErrorMsg)
+						if errMsg == "" {
+							errMsg = s.getTxStatusMessage(res.StatusCode)
+						}
+						tracked.ErrorMessage = errMsg
 					}
 				}
 				s.txTrackerMu.Unlock()
+				// Đánh thức kênh SSE ngay lập tức để UI hiển thị trạng thái Bị từ chối thay vì chờ tới block sau
+				select {
+				case s.txUpdateChan <- struct{}{}:
+				default:
+				}
 			}
 
 			for sender, resList := range txsBySender {
 				if len(resList) >= 2 {
 					senderBytes, _ := hex.DecodeString(sender)
 					var txsBytes [][]byte
-					var nonces []uint64
 					for _, r := range resList {
 						txsBytes = append(txsBytes, r.TxData)
-						nonces = append(nonces, r.Tx.Nonce)
 					}
-					sort.Slice(nonces, func(i, j int) bool { return nonces[i] < nonces[j] })
-					startNonce := nonces[0]
-					endNonce := nonces[len(nonces)-1]
-					seqNum := startNonce
-
-					batchData := node_p2p.PackSequentialBatch(senderBytes, seqNum, startNonce, endNonce, txsBytes)
-					if s.netMgr.PubSub != nil {
-						go func(data []byte) {
-							if err := s.netMgr.PubSub.Publish("txs", data); err != nil {
-								log.Printf("[P2P-BROADCAST] ❌ Phát sóng lô TXSQ thất bại sau khi xe buýt duyệt: %v", err)
-							} else {
-								log.Printf("[P2P-BROADCAST] 🚀 Đã phát sóng lô TXSQ của ví %s (%d giao dịch) lên GossipSub.", sender[:8], len(txsBytes))
-							}
-						}(batchData)
-					}
+					s.publishChunkedSequentialBatch(senderBytes, txsBytes, "TXBUS")
 				} else if len(resList) == 1 {
 					go func(data []byte) {
 						if err := s.netMgr.BroadcastTransaction(data); err != nil {
@@ -647,6 +645,7 @@ func (s *RPCServer) SyncBlockToTracker(height uint64) {
 		amount      uint64
 		fee         uint64
 		nonce       uint64
+		version     uint64
 		isNew       bool
 	}
 	var userTxsToUpdate []pendingUpdate
@@ -704,6 +703,7 @@ func (s *RPCServer) SyncBlockToTracker(height uint64) {
 				amount:      amount,
 				fee:         tx.Fee,
 				nonce:       tx.Nonce,
+				version:     tx.Version,
 				isNew:       isNew,
 			})
 		}
@@ -759,6 +759,7 @@ func (s *RPCServer) SyncBlockToTracker(height uint64) {
 						IsFinalized:   finalized,
 						Confirmations: confirmations,
 						ErrorMessage:  errMsg,
+						Version:       item.version,
 					}
 
 					// Cập nhật số dư chốt sổ cho đối tượng mới thêm
@@ -786,6 +787,9 @@ func (s *RPCServer) SyncBlockToTracker(height uint64) {
 						t.Status = statCode
 						t.IsFinalized = finalized
 						t.Confirmations = confirmations
+						if item.version > 0 {
+							t.Version = item.version
+						}
 
 						if statCode != 1 {
 							t.ErrorMessage = s.getTxStatusMessage(statCode)
@@ -2016,6 +2020,8 @@ func (s *RPCServer) getTxStatusText(code uint32, confirmations uint64, finalized
 		return "⏳ Đang chờ xác nhận (Mempool)"
 	case 9:
 		return "BỊ TỪ CHỐI (Mempool): Lỗi nghiệp vụ hoặc sai chữ ký"
+	case 99:
+		return "⏳ Đang chờ xác nhận (TxBus)"
 	default:
 		return "Bị từ chối (REJECTED)"
 	}
@@ -2044,6 +2050,36 @@ func (s *RPCServer) getTxStatusMessage(statusCode uint32) string {
 		return "Lỗi thực thi mã lệnh (Script Failure)"
 	case 99:
 		return "⏳ Đang chờ xe buýt (WAITING_FOR_BUS)"
+	case 101:
+		return "Giải mã dữ liệu giao dịch thất bại (Invalid Protobuf)"
+	case 102:
+		return "Địa chỉ người gửi thiếu hoặc sai định dạng (32 bytes)"
+	case 104:
+		return "Xác thực chữ ký thất bại (Ed25519 / ML-DSA-65)"
+	case 105:
+		return "Sai thứ tự Nonce: Nonce quá thấp so với Sổ cái"
+	case 106:
+		return "Sai thứ tự Nonce: Bị nhảy cóc (Nonce Gap)"
+	case 107:
+		return "Không đủ số dư khả dụng hoặc mã băm khối tham chiếu đã quá hạn"
+	case 108:
+		return "Thiếu hoặc sai mã băm khối tham chiếu (recent_block_hash)"
+	case 109:
+		return "Sai Chain ID (Yêu cầu Mainnet 25062025)"
+	case 110:
+		return "Phiên bản giao dịch không được hỗ trợ (chỉ hỗ trợ V1 hoặc V2)"
+	case 111:
+		return "Mức phí giao dịch không hợp lệ (V1: 250/500/1000, V2 PQC x3: 750/1500/3000 VNT)"
+	case 112:
+		return "Số tiền giao dịch phải lớn hơn 0"
+	case 113:
+		return "Địa chỉ người nhận thiếu hoặc sai định dạng (32 bytes)"
+	case 114:
+		return "Giao dịch Kháng Lượng Tử (ML-DSA-65 / Version 2) sẽ được kích hoạt khi sẵn sàng cho việc fork mạng lưới để tích hợp lượng tử"
+	case 998:
+		return "Lỗi nạp giao dịch vào Mempool cục bộ"
+	case 999:
+		return "Lỗi kết nối gRPC tới lõi Sổ cái"
 	default:
 		return "" // Không có lỗi đặc biệt
 	}
@@ -2918,6 +2954,7 @@ func (s *RPCServer) Start() {
 	r.HandleFunc("/api/v1/wallet/create", s.localhostOnly(s.handleWalletCreate)).Methods("POST")
 	r.HandleFunc("/api/v1/wallet/restore", s.localhostOnly(s.handleWalletRestore)).Methods("POST")
 	r.HandleFunc("/api/v1/wallet/preview", s.localhostOnly(s.handleWalletPreview)).Methods("POST")
+	r.HandleFunc("/api/v1/wallet/pubkey", s.localhostOnly(s.handleWalletExportPubkey)).Methods("POST")
 	r.HandleFunc("/api/v1/wallet/list", s.localhostOnly(s.handleWalletList)).Methods("GET")
 	r.HandleFunc("/api/v1/wallet/delete", s.localhostOnly(s.handleWalletDelete)).Methods("POST")
 	r.HandleFunc("/api/v1/fees/calculate", s.walletGate(s.handleFeeCalculate)).Methods("GET")
@@ -2996,6 +3033,12 @@ func (s *RPCServer) Start() {
 	// Tại sao: Tránh lộ thông tin kiểm toán nội bộ ra Internet
 	r.HandleFunc("/api/v1/node/purge", s.localhostOnly(s.handlePurgeData)).Methods("POST")
 	r.HandleFunc("/api/v1/node/install-env", s.localhostOnly(s.handleInstallEnvironment)).Methods("POST")
+	r.HandleFunc("/api/v1/node/log-lang", s.localhostOnly(s.handleLogLang)).Methods("GET", "POST")
+	// Cổng nhập dữ liệu sổ cái thủ công (ZIP/Thư mục) & tự động nạp nóng lõi SCL (chỉ cho phép Localhost)
+	r.HandleFunc("/api/v1/node/ledger-import/status", s.localhostOnly(s.handleLedgerImportStatus)).Methods("GET")
+	r.HandleFunc("/api/v1/node/ledger-import/browse", s.localhostOnly(s.handleLedgerImportBrowse)).Methods("POST")
+	r.HandleFunc("/api/v1/node/ledger-import/inspect", s.localhostOnly(s.handleLedgerImportInspect)).Methods("POST")
+	r.HandleFunc("/api/v1/node/ledger-import/start", s.localhostOnly(s.handleLedgerImportStart)).Methods("POST")
 	r.HandleFunc("/api/v1/snapshot/import", s.localhostOnly(s.handleManualSnapshotImport)).Methods("POST")
 	r.HandleFunc("/api/v1/snapshot/export", s.localhostOnly(s.handleManualSnapshotExport)).Methods("POST")
 	r.HandleFunc("/api/v1/mempool/purge", s.localhostOnly(s.handleMempoolPurge)).Methods("POST")
@@ -3148,6 +3191,7 @@ func (s *RPCServer) handleGetBlock(w http.ResponseWriter, r *http.Request) {
 				"amount":        amount,
 				"fee":           tx.Fee,
 				"nonce":         tx.Nonce,
+				"version":       tx.Version,
 				"confirmations": confs,
 				"status":        status,
 				"status_code":   statCode,
@@ -3205,7 +3249,16 @@ func (s *RPCServer) handleGetBalance(w http.ResponseWriter, r *http.Request) {
 	// Tại sao thiết kế như vậy: Theo yêu cầu nâng cấp của Bạn, API sẽ trả về expected_nonce
 	// để các bộ bơm stress test tự động đồng bộ chuẩn xác khi gặp lỗi/mất mạng tạm thời.
 	cleanAddrStr := hex.EncodeToString(addr)
-	expectedNonce := s.netMgr.Mempool.GetExpectedNonce(cleanAddrStr, nonce)
+	expectedNonce := nonce
+	mempoolPending := uint64(0)
+	if s.netMgr != nil && s.netMgr.Mempool != nil {
+		expectedNonce = s.netMgr.Mempool.GetExpectedNonce(cleanAddrStr, nonce)
+		mempoolPending = s.netMgr.Mempool.GetPendingSpend(cleanAddrStr)
+	}
+	available := uint64(0)
+	if spendable > mempoolPending {
+		available = spendable - mempoolPending
+	}
 
 	resp := map[string]interface{}{
 		"address":        addrStr,
@@ -3214,9 +3267,11 @@ func (s *RPCServer) handleGetBalance(w http.ResponseWriter, r *http.Request) {
 		"coin_id":        "BTC_Z",
 		"coin_index":     0,
 		"balances": map[string]uint64{
-			"btc_z":     total,     // Tổng số dư thực tế trên Ledger
-			"spendable": spendable, // Số dư đã qua 6 khối Maturity
-			"pending":   pending,   // Số dư đang đợi trưởng thành
+			"btc_z":           total,          // Tổng số dư thực tế trên Ledger
+			"spendable":       spendable,      // Số dư đã qua 6 khối Maturity
+			"pending":         pending,        // Số dư đang đợi trưởng thành
+			"mempool_pending": mempoolPending, // Số dư đang treo chờ xử lý trong Mempool/TxBus
+			"available":       available,      // Số dư thực sự khả dụng để tạo giao dịch mới
 		},
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -3443,6 +3498,32 @@ func (s *RPCServer) allowTransactions(sender string, count int) bool {
 	return false
 }
 
+// acquireSenderLock tuần tự hóa thao tác cấp Nonce và ký giao dịch theo từng địa chỉ ví gửi.
+// Tại sao: Ngăn race condition cấp trùng Nonce khi người dùng bấm gửi nhiều giao dịch sát nhau hoặc từ nhiều tab.
+func (s *RPCServer) acquireSenderLock(senderHex string) func() {
+	s.senderLocksMu.Lock()
+	if s.senderLocks == nil {
+		s.senderLocks = make(map[string]*countedMutex)
+	}
+	lock, exists := s.senderLocks[senderHex]
+	if !exists {
+		lock = &countedMutex{}
+		s.senderLocks[senderHex] = lock
+	}
+	atomic.AddInt32(&lock.refCount, 1)
+	s.senderLocksMu.Unlock()
+
+	lock.Lock()
+	return func() {
+		lock.Unlock()
+		s.senderLocksMu.Lock()
+		if atomic.AddInt32(&lock.refCount, -1) == 0 {
+			delete(s.senderLocks, senderHex)
+		}
+		s.senderLocksMu.Unlock()
+	}
+}
+
 func (s *RPCServer) handleSendTx(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	log.Printf("[RPC-DEBUG] 🏁 Bắt đầu handleSendTx từ %s", r.RemoteAddr)
@@ -3462,15 +3543,14 @@ func (s *RPCServer) handleSendTx(w http.ResponseWriter, r *http.Request) {
 	}
 	defer r.Body.Close()
 
-	senderHex := strings.TrimPrefix(req.Sender, "0x")
-
-	receiverHex := strings.TrimPrefix(req.Receiver, "0x")
+	senderHex := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(req.Sender, "0x")))
+	receiverHex := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(req.Receiver, "0x")))
 
 	// [LỚP 0] Rate Limiting Check
 	if !s.allowTransactions(senderHex, 1) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusTooManyRequests)
-		json.NewEncoder(w).Encode(map[string]string{"status": "Error", "message": "Rate limit exceeded. Too many transactions from this address."})
+		json.NewEncoder(w).Encode(map[string]string{"status": "Error", "error_code": "RATE_LIMITED", "message": "Rate limit exceeded. Too many transactions from this address."})
 		return
 	}
 	log.Printf("[RPC-DEBUG] ✅ Rate Limit OK (%v)", time.Since(start))
@@ -3479,24 +3559,56 @@ func (s *RPCServer) handleSendTx(w http.ResponseWriter, r *http.Request) {
 	if err != nil || len(senderBytes) != 32 {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]string{"status": "Error", "message": "Địa chỉ người gửi không hợp lệ"})
+		json.NewEncoder(w).Encode(map[string]string{"status": "Error", "error_code": "INVALID_SENDER", "message": "Địa chỉ người gửi không hợp lệ"})
 		return
 	}
 	receiverBytes, err := hex.DecodeString(receiverHex)
 	if err != nil || len(receiverBytes) != 32 {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]string{"status": "Error", "message": "Địa chỉ người nhận không hợp lệ"})
+		json.NewEncoder(w).Encode(map[string]string{"status": "Error", "error_code": "INVALID_RECEIVER", "message": "Địa chỉ người nhận không hợp lệ"})
+		return
+	}
+	if bytes.Equal(senderBytes, receiverBytes) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"status": "Error", "error_code": "SELF_TRANSFER", "message": "Không thể tự chuyển tiền cho chính địa chỉ ví gửi"})
 		return
 	}
 
-	// 1. Lấy Private Key của ví gửi
-	_, err = s.walletMgr.LoadWallet(senderHex)
+	// Tuần tự hóa thao tác đọc Nonce, ký và đẩy vào TxBus cho từng ví gửi để chống trùng Nonce
+	releaseSenderLock := s.acquireSenderLock(senderHex)
+	defer releaseSenderLock()
+
+	// 1. Lấy thông tin ví gửi (hỗ trợ cả V1 Ed25519 và V2 Kháng Lượng Tử ML-DSA-65)
+	wallet, err := s.walletMgr.LoadWallet(senderHex)
 	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
 		json.NewEncoder(w).Encode(map[string]string{"status": "Error", "message": "ERR_WATCH_ONLY"})
 		return
+	}
+	txVersion := wallet.TxVersion()
+
+	// [PQC-HARDFORK-GATE] Chặn chi tiêu từ ví Kháng Lượng Tử V2 trước khi Hardfork được kích hoạt trên mạng lưới.
+	// Tại sao: Ví V2 vẫn có thể tạo trước và nhận tiền/phần thưởng đào (qua giao dịch V1 tới địa chỉ 32-byte),
+	// nhưng chặn sớm giao dịch V2 ở RPC giúp tránh lãng phí Argon2id và từ chối rõ ràng trước khi vào Mempool.
+	if txVersion == 2 {
+		nextHeight := uint64(1)
+		if s.bridge != nil {
+			nextHeight = s.bridge.GetCurrentVersion() + 1
+		}
+		if !node_p2p.IsPqcActive(nextHeight) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"status":              "Error",
+				"error_code":          "PQC_NOT_ACTIVATED",
+				"pqc_hardfork_height": node_p2p.PqcHardforkHeight,
+				"message":             "Giao dịch Kháng Lượng Tử (ML-DSA-65 / Version 2) sẽ được kích hoạt khi sẵn sàng cho việc fork mạng lưới để tích hợp lượng tử. Ví V2 hiện vẫn có thể nhận tiền và lưu trữ an toàn ngay lập tức.",
+			})
+			return
+		}
 	}
 
 	// [V7.0 PERFORMANCE] Thử lấy seed từ cache để tránh Argon2id (Stress test bottleneck)
@@ -3528,35 +3640,43 @@ func (s *RPCServer) handleSendTx(w http.ResponseWriter, r *http.Request) {
 		log.Printf("[RPC-DEBUG] 🔐 Seed Cache MISS (Argon2id calculated) - %v", time.Since(start))
 	}
 
-	// 2. [V1.3 - PHỤ LỤC H] Tính toán Phí đa tầng và Anti-Spam
+	// 2. [V1.3 - PHỤ LỤC H] Tính toán Phí đa tầng
 	amountStr := strings.Trim(string(req.Amount), "\"")
 	amountVNT, err := s.AmountToVNT(amountStr)
-	if err != nil {
+	if err != nil || amountVNT == 0 {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]string{"status": "Error", "message": "Định dạng số tiền không hợp lệ!"})
+		json.NewEncoder(w).Encode(map[string]string{"status": "Error", "error_code": "INVALID_AMOUNT", "message": "Định dạng số tiền không hợp lệ hoặc phải lớn hơn 0!"})
 		return
 	}
 
 	baseFee := req.BaseFee
 	if baseFee == 0 {
-		baseFee = 250 // Mặc định Standard
+		baseFee = node_p2p.NormalizeFeeForVersion(node_p2p.FeeStandard, txVersion) // V1: 250 VNT, V2 PQC (x3): 750 VNT
 	}
 
-	// [LỚP 1] Validate Phí 3 Tầng cố định
-	if !s.bridge.IsValidFee(baseFee) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]string{"status": "Error", "message": "Mức phí không hợp lệ. Phải là 250, 500 hoặc 1000."})
-		return
-	}
-
-	// [LỚP 2] Chặn Spam Nano-dust: Nếu < 10 VNT, buộc dùng ít nhất PRIORITY (500)
-	if amountVNT < 10 && baseFee < 500 {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]string{"status": "Error", "message": "Giao dịch Nano-dust (<10 VNT) yêu cầu phí tối thiểu PRIORITY (500)."})
-		return
+	// [LỚP 1] Validate Phí 3 Tầng cố định theo phiên bản (V1: 250/500/1000, V2 PQC: 750/1500/3000 VNT)
+	var feeVNT uint64
+	if txVersion == 2 {
+		if !node_p2p.IsValidFeeForVersion(baseFee, 2) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]string{
+				"status":     "Error",
+				"error_code": "INVALID_FEE",
+				"message":    "Mức phí giao dịch Kháng Lượng Tử (ML-DSA-65) không hợp lệ. Phải là 750, 1500 hoặc 3000 VNT (x3 mức phí chuẩn).",
+			})
+			return
+		}
+		feeVNT = baseFee
+	} else {
+		if !s.bridge.IsValidFee(baseFee) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]string{"status": "Error", "error_code": "INVALID_FEE", "message": "Mức phí không hợp lệ. Phải là 250, 500 hoặc 1000."})
+			return
+		}
+		feeVNT = s.bridge.CalculateNanoFee(amountVNT, uint32(baseFee))
 	}
 
 	// [V7.3 PERFORMANCE] Balance Cache: Giảm tải FFI Bridge
@@ -3572,19 +3692,26 @@ func (s *RPCServer) handleSendTx(w http.ResponseWriter, r *http.Request) {
 		s.balanceCacheTime[senderHex] = time.Now()
 		s.balanceCacheMu.Unlock()
 	}
-	feeVNT := s.bridge.CalculateNanoFee(amountVNT, uint32(baseFee))
+
+	// Cộng phí khởi tạo ví mới (1000 VNT) nếu ví nhận chưa tồn tại trên sổ cái (khớp 100% với Rust Core lib.rs)
+	creationFee := uint64(0)
+	curVer := uint32(s.bridge.GetCurrentVersion())
+	if s.bridge.GetBalance(nil, receiverBytes, curVer) == 0 && s.bridge.GetNonce(nil, receiverBytes) == 0 {
+		creationFee = 1000
+	}
 
 	// Tính tổng số tiền đang "treo" trong Mempool của địa chỉ này (O(1) Optimized)
 	mempoolPending := s.netMgr.Mempool.GetPendingSpend(senderHex)
 
-	totalNeeded := amountVNT + feeVNT
+	totalNeeded := amountVNT + feeVNT + creationFee
 	if spendable < (mempoolPending + totalNeeded) {
 		log.Printf("[RPC-AUDIT] ❌ Giao dịch bị từ chối: Tổng chi tiêu (Mempool: %d + New: %d) vượt quá số dư Spendable: %d", mempoolPending, totalNeeded, spendable)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{
-			"status":  "Error",
-			"message": fmt.Sprintf("Số dư không đủ để bao phủ các giao dịch đang chờ. Cần thêm: %.8f GO", float64(mempoolPending+totalNeeded-spendable)/1e8),
+			"status":     "Error",
+			"error_code": "INSUFFICIENT_BALANCE",
+			"message":    fmt.Sprintf("Số dư không đủ để bao phủ giao dịch (gồm phí mạng %d VNT và phí khởi tạo ví %d VNT). Cần thêm: %.8f GO", feeVNT, creationFee, float64(mempoolPending+totalNeeded-spendable)/1e8),
 		})
 		return
 	}
@@ -3641,16 +3768,17 @@ func (s *RPCServer) handleSendTx(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		// Gọi Rust Core để TỰ TAY tạo và ký Giao dịch (Source of Truth)
+		// Gọi Rust Core để TỰ TAY tạo và ký Giao dịch (Source of Truth - hỗ trợ cả V1 Ed25519 và V2 ML-DSA-65)
 		var err error
-		tx, err = s.bridge.PrepareTransaction(
+		tx, err = s.bridge.PrepareTransactionWithVersion(
 			senderBytes,
 			receiverBytes,
 			amountVNT,
 			feeVNT,
 			nextNonce,
-			seed[:32], // Private Key (Seed)
+			seed[:32], // Private Key (Seed 32-byte đã tách miền mật mã theo loại ví)
 			recentHash,
+			txVersion,
 		)
 
 		if err != nil {
@@ -3674,21 +3802,57 @@ func (s *RPCServer) handleSendTx(w http.ResponseWriter, r *http.Request) {
 	s.txTrackerMu.Lock()
 	if tracked, exists := s.txTracker[txHashStr]; exists {
 		tracked.Status = 99
+		tracked.Version = txVersion
 		tracked.ErrorMessage = s.getTxStatusMessage(99)
 	}
 	s.txTrackerMu.Unlock()
 	s.triggerSave()
 
-	// Ném vào Trạm chờ (TxBus RAM Channel)
-	s.netMgr.Mempool.PushToTxBus(txBytes, true)
+	// Ném vào Trạm chờ (TxBus RAM Channel) kèm đặt chỗ Nonce & số dư tức thì để chống race khi gửi nhiều giao dịch liên tiếp
+	pushedToBus := false
+	if s.netMgr != nil && s.netMgr.Mempool != nil {
+		if mp, ok := s.netMgr.Mempool.(*node_p2p.Mempool); ok {
+			pushedToBus = mp.PushToTxBusReserved(txHashStr, senderHex, nextNonce, totalNeeded, txBytes, true)
+		} else {
+			pushedToBus = s.netMgr.Mempool.PushToTxBus(txBytes, true)
+		}
+	}
+	if !pushedToBus {
+		s.txTrackerMu.Lock()
+		if tracked, exists := s.txTracker[txHashStr]; exists {
+			tracked.Status = 10
+			tracked.ErrorMessage = "Hàng đợi Mempool (TxBus) đang quá tải, vui lòng thử lại sau."
+		}
+		s.txTrackerMu.Unlock()
+		s.triggerSave()
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"status":     "Error",
+			"error_code": "TX_BUS_FULL",
+			"message":    "Hàng đợi giao dịch của Node (TxBus) đang quá tải, giao dịch chưa được phát sóng. Vui lòng thử lại.",
+			"audit_logs": auditLogs,
+		})
+		return
+	}
+	// Làm mới balanceCache của ví gửi sau khi đã trừ phần đang chờ trong TxBus
+	s.balanceCacheMu.Lock()
+	delete(s.balanceCache, senderHex)
+	s.balanceCacheMu.Unlock()
 	auditLogs = append(auditLogs, "🛡️ [PHASE 5] Ném vào trạm chờ: Đã chuyển giao dịch vào hàng đợi TxBus (RAM).")
 
-	log.Printf("[RPC-SEND] ✅ [ASYNC-SUCCESS] Giao dịch %s đã xếp hàng chờ xe buýt.", safeShortID(txHashStr))
+	peerCount := s.netMgr.GetPeerCount()
+	log.Printf("[RPC-SEND] ✅ [ASYNC-SUCCESS] Giao dịch %s đã xếp hàng chờ xe buýt (Peers: %d).", safeShortID(txHashStr), peerCount)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"status":     "Success",
-		"txid":       txHashStr,
-		"audit_logs": auditLogs,
+		"status":       "Success",
+		"txid":         txHashStr,
+		"tx_version":   txVersion,
+		"fee_vnt":      feeVNT,
+		"creation_fee": creationFee,
+		"peer_count":   peerCount,
+		"audit_logs":   auditLogs,
 	})
 }
 
@@ -3710,7 +3874,7 @@ func (s *RPCServer) handleSendBatchTx(w http.ResponseWriter, r *http.Request) {
 		SignedTxs []string `json:"signed_txs"`
 	}
 
-	if err := json.NewDecoder(io.LimitReader(r.Body, 512*1024)).Decode(&req); err != nil { // 0.5MB limit cho lô lớn
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024*1024)).Decode(&req); err != nil { // 4MB limit cho lô lớn (hỗ trợ cả giao dịch PQC ~5.4KB)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]string{"status": "Error", "message": err.Error()})
@@ -3809,6 +3973,10 @@ func (s *RPCServer) handleSendBatchTx(w http.ResponseWriter, r *http.Request) {
 
 		results := make([]txEvalResult, len(req.SignedTxs))
 		var wg sync.WaitGroup
+		nextHeight := uint64(1)
+		if s.bridge != nil {
+			nextHeight = s.bridge.GetCurrentVersion() + 1
+		}
 
 		for idx, txHex := range req.SignedTxs {
 			wg.Add(1)
@@ -3832,9 +4000,23 @@ func (s *RPCServer) handleSendBatchTx(w http.ResponseWriter, r *http.Request) {
 				}
 				res.tx = &tx
 
-				// Kiểm tra chữ ký Ed25519 bằng Go Native để tránh bão gRPC Storm mà vẫn bảo đảm an ninh nghiêm ngặt
+				// Kiểm tra phiên bản giao dịch, cổng kích hoạt Hardfork PQC và mức phí tương ứng (V1 hoặc V2 x3)
+				if tx.Version != 1 && tx.Version != 2 {
+					res.err = fmt.Errorf("Giao dịch index %d có phiên bản không hợp lệ (%d)", i, tx.Version)
+					return
+				}
+				if tx.Version == 2 && !node_p2p.IsPqcActive(nextHeight) {
+					res.err = fmt.Errorf("Giao dịch index %d (PQC ML-DSA-65) chưa được kích hoạt Hardfork (height=%d)", i, nextHeight)
+					return
+				}
+				if !node_p2p.IsValidFeeForVersion(tx.Fee, tx.Version) {
+					res.err = fmt.Errorf("Giao dịch index %d có mức phí không hợp lệ (%d VNT cho Version %d)", i, tx.Fee, tx.Version)
+					return
+				}
+
+				// Kiểm tra chữ ký (Ed25519 V1 hoặc ML-DSA-65 V2) bằng Go Native để tránh bão gRPC Storm
 				if !node_p2p.VerifySignatureNative(&tx) {
-					audit.AuditLog("SIGNATURE_SPOOFING", "local", fmt.Sprintf("Phát hiện giao dịch Batch index %d có chữ ký Ed25519 giả mạo", i))
+					audit.AuditLog("SIGNATURE_SPOOFING", "local", fmt.Sprintf("Phát hiện giao dịch Batch index %d có chữ ký giả mạo (Version %d)", i, tx.Version))
 					res.err = fmt.Errorf("Giao dịch index %d có chữ ký không hợp lệ (Native Go)", i)
 					return
 				}
@@ -3896,12 +4078,26 @@ func (s *RPCServer) handleSendBatchTx(w http.ResponseWriter, r *http.Request) {
 		// --- TRƯỜNG HỢP 2: Lô giao dịch cần Node ký tự động (Online Batch) ---
 		auditLogs = append(auditLogs, "🛡️ [EBP-PHASE 2] Khởi chạy quy trình chuẩn bị và ký lô giao dịch tự động...")
 
-		// Lấy Private Key của ví gửi
-		_, err = s.walletMgr.LoadWallet(senderHex)
+		// Lấy thông tin ví gửi (hỗ trợ cả V1 Ed25519 và V2 ML-DSA-65)
+		wallet, err := s.walletMgr.LoadWallet(senderHex)
 		if err != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			json.NewEncoder(w).Encode(map[string]string{"status": "Error", "message": "Ví sàn chưa được đăng ký hoặc Watch-Only"})
+			return
+		}
+		txVersion := wallet.TxVersion()
+
+		highestHeight := s.bridge.GetCurrentVersion()
+		if txVersion == 2 && !node_p2p.IsPqcActive(highestHeight+1) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"status":              "Error",
+				"error_code":          "PQC_NOT_ACTIVATED",
+				"pqc_hardfork_height": node_p2p.PqcHardforkHeight,
+				"message":             "Lô giao dịch Kháng Lượng Tử (ML-DSA-65 / Version 2) chưa mở; sẽ được kích hoạt khi sẵn sàng cho việc fork mạng lưới để tích hợp lượng tử.",
+			})
 			return
 		}
 
@@ -3913,7 +4109,6 @@ func (s *RPCServer) handleSendBatchTx(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		highestHeight := s.bridge.GetCurrentVersion()
 		recentHash := s.bridge.GetBlockHash(highestHeight)
 		if recentHash == nil {
 			recentHash = make([]byte, 32)
@@ -3977,9 +4172,22 @@ func (s *RPCServer) handleSendBatchTx(w http.ResponseWriter, r *http.Request) {
 
 				baseFee := txItem.BaseFee
 				if baseFee == 0 {
-					baseFee = 250
+					baseFee = node_p2p.NormalizeFeeForVersion(node_p2p.FeeStandard, txVersion)
 				}
-				feeVNT := s.bridge.CalculateNanoFee(amountVNT, uint32(baseFee))
+				var feeVNT uint64
+				if txVersion == 2 {
+					if !node_p2p.IsValidFeeForVersion(baseFee, 2) {
+						res.err = fmt.Errorf("Giao dịch index %d có mức phí PQC không hợp lệ (%d VNT, yêu cầu 750/1500/3000)", i, baseFee)
+						return
+					}
+					feeVNT = baseFee
+				} else {
+					if !node_p2p.IsValidFeeForVersion(baseFee, 1) {
+						res.err = fmt.Errorf("Giao dịch index %d có mức phí không hợp lệ (%d VNT, yêu cầu 250/500/1000)", i, baseFee)
+						return
+					}
+					feeVNT = s.bridge.CalculateNanoFee(amountVNT, uint32(baseFee))
+				}
 				res.feeVNT = feeVNT
 
 				expectedNonce := currentNonce + uint64(i)
@@ -3988,8 +4196,8 @@ func (s *RPCServer) handleSendBatchTx(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 
-				// Tạo và ký giao dịch bằng Rust
-				tx, err := s.bridge.PrepareTransaction(
+				// Tạo và ký giao dịch bằng Rust Core theo đúng phiên bản ví (V1 Ed25519 hoặc V2 ML-DSA-65)
+				tx, err := s.bridge.PrepareTransactionWithVersion(
 					senderBytes,
 					receiverBytes,
 					amountVNT,
@@ -3997,6 +4205,7 @@ func (s *RPCServer) handleSendBatchTx(w http.ResponseWriter, r *http.Request) {
 					expectedNonce,
 					seed[:32],
 					recentHash,
+					txVersion,
 				)
 				if err != nil {
 					res.err = fmt.Errorf("Rust Core từ chối chuẩn bị giao dịch index %d: %v", i, err)
@@ -4142,37 +4351,7 @@ func (s *RPCServer) handleSendBatchTx(w http.ResponseWriter, r *http.Request) {
 	// AddValidatedTx ở trên đã tự động cập nhật projectedNonce khi nạp mempool thành công.
 
 	if len(validTxsBytes) >= 2 {
-		// SỬA ĐỔI: Chia nhỏ lô để phát sóng, mỗi gói tối đa 500 TX (~350KB) chống nghẽn P2P và khớp với maxSize (500KB) của P2P Shield
-		const maxGossipBatch = 500
-		for i := 0; i < len(validTxsBytes); i += maxGossipBatch {
-			end := i + maxGossipBatch
-			if end > len(validTxsBytes) {
-				end = len(validTxsBytes)
-			}
-			chunkBytes := validTxsBytes[i:end]
-
-			var nonces []uint64
-			for _, txBytes := range chunkBytes {
-				var tx pb_block.Transaction
-				proto.Unmarshal(txBytes, &tx)
-				nonces = append(nonces, tx.Nonce)
-			}
-			sort.Slice(nonces, func(i, j int) bool { return nonces[i] < nonces[j] })
-			startNonce := nonces[0]
-			endNonce := nonces[len(nonces)-1]
-			seqNum := startNonce
-
-			batchData := node_p2p.PackSequentialBatch(senderBytes, seqNum, startNonce, endNonce, chunkBytes)
-			if s.netMgr.PubSub != nil {
-				go func(data []byte, count int, sNonce uint64) {
-					if err := s.netMgr.PubSub.Publish("txs", data); err != nil {
-						log.Printf("[P2P-BROADCAST] ❌ Phát sóng lô TXSQ thất bại: %v", err)
-					} else {
-						log.Printf("[P2P-BROADCAST] 🚀 Đã phát sóng chunk TXSQ (%d TXs, Start: %d) lên GossipSub.", count, sNonce)
-					}
-				}(batchData, len(chunkBytes), startNonce)
-			}
-		}
+		s.publishChunkedSequentialBatch(senderBytes, validTxsBytes, "EBP-RPC")
 	} else if len(validTxsBytes) == 1 {
 		go func(data []byte) {
 			if err := s.netMgr.BroadcastTransaction(data); err != nil {
@@ -4198,6 +4377,66 @@ func (s *RPCServer) handleSendBatchTx(w http.ResponseWriter, r *http.Request) {
 		"audit_logs":  auditLogs,
 		"duration_ms": time.Since(start).Milliseconds(),
 	})
+}
+
+// publishChunkedSequentialBatch chia lô giao dịch TXSQ theo cả giới hạn số lượng (500 TX) và giới hạn dung lượng byte (3 MB).
+// Tại sao bắt buộc kiểm soát cả dung lượng byte: Giao dịch Kháng Lượng Tử V2 nặng ~5.4 KB/TX. Nếu gom 1000-2500 TX V2 vào 1 gói duy nhất
+// (~13.5 MB) sẽ vượt ngưỡng tường lửa 5 MB của GossipSub topic "txs" tại network_manager.go và làm peer phạt nhầm node phát sóng.
+func (s *RPCServer) publishChunkedSequentialBatch(senderBytes []byte, txsBytes [][]byte, sourceTag string) {
+	if s.netMgr == nil || s.netMgr.PubSub == nil || len(txsBytes) == 0 || len(senderBytes) != 32 {
+		return
+	}
+	const maxGossipBatchCount = 500
+	const maxGossipBatchBytes = 3 * 1024 * 1024 // 3 MB (< 5 MB P2P Shield limit)
+
+	for startIdx := 0; startIdx < len(txsBytes); {
+		chunkBytes := make([][]byte, 0, maxGossipBatchCount)
+		accumBytes := 64 // Header overhead TXSQ
+		endIdx := startIdx
+
+		for endIdx < len(txsBytes) && len(chunkBytes) < maxGossipBatchCount {
+			itemLen := 4 + len(txsBytes[endIdx])
+			if len(chunkBytes) > 0 && accumBytes+itemLen > maxGossipBatchBytes {
+				break
+			}
+			chunkBytes = append(chunkBytes, txsBytes[endIdx])
+			accumBytes += itemLen
+			endIdx++
+		}
+		startIdx = endIdx
+
+		if len(chunkBytes) == 1 {
+			go func(data []byte) {
+				if err := s.netMgr.BroadcastTransaction(data); err != nil {
+					log.Printf("[P2P-BROADCAST] ❌ [%s] Phát sóng đơn lẻ thất bại: %v", sourceTag, err)
+				}
+			}(chunkBytes[0])
+			continue
+		}
+
+		var nonces []uint64
+		for _, txRaw := range chunkBytes {
+			var tx pb_block.Transaction
+			if err := proto.Unmarshal(txRaw, &tx); err == nil {
+				nonces = append(nonces, tx.Nonce)
+			}
+		}
+		if len(nonces) == 0 {
+			continue
+		}
+		sort.Slice(nonces, func(i, j int) bool { return nonces[i] < nonces[j] })
+		startNonce := nonces[0]
+		endNonce := nonces[len(nonces)-1]
+
+		batchData := node_p2p.PackSequentialBatch(senderBytes, startNonce, startNonce, endNonce, chunkBytes)
+		go func(data []byte, count int, sNonce uint64) {
+			if err := s.netMgr.PubSub.Publish("txs", data); err != nil {
+				log.Printf("[P2P-BROADCAST] ❌ [%s] Phát sóng chunk TXSQ thất bại: %v", sourceTag, err)
+			} else {
+				log.Printf("[P2P-BROADCAST] 🚀 [%s] Đã phát sóng chunk TXSQ (%d TXs, %d bytes, Start: %d) lên GossipSub.", sourceTag, count, len(data), sNonce)
+			}
+		}(batchData, len(chunkBytes), startNonce)
+	}
 }
 
 func (s *RPCServer) handleSetMinerAddress(w http.ResponseWriter, r *http.Request) {
@@ -4588,21 +4827,30 @@ func (s *RPCServer) handleRecentTransactions(w http.ResponseWriter, r *http.Requ
 					Status:        status,
 					StatusCode:    statCode,
 					Nonce:         tx.Nonce,
+					Version:       tx.Version,
 					Direction:     s.getTxDirection(tx),
 				})
 				countConfirmed++
 			}
 		} else {
 			isStillInMempool := mempoolSet[txID]
+			isInBus := false
+			if s.netMgr != nil && s.netMgr.Mempool != nil {
+				if mp, ok := s.netMgr.Mempool.(*node_p2p.Mempool); ok {
+					isInBus = mp.IsInFlight(txID)
+				}
+			}
 
 			if !isStillInMempool {
 				statCode := tx.Status
-				if statCode < 2 {
+				if statCode == 99 && isInBus {
+					statCode = 99
+				} else if statCode < 2 {
 					statCode = 3
 				}
 				statusText := s.getTxStatusText(statCode, 0, false)
-				errMsg := tx.ErrorMessage
-				if errMsg == "" {
+				errMsg := strings.TrimSpace(tx.ErrorMessage)
+				if errMsg == "" || (statCode != 99 && strings.Contains(errMsg, "WAITING_FOR_BUS")) {
 					errMsg = s.getTxStatusMessage(statCode)
 				}
 				result = append(result, TxResponse{
@@ -4621,6 +4869,7 @@ func (s *RPCServer) handleRecentTransactions(w http.ResponseWriter, r *http.Requ
 					PrevBalance:   tx.PrevBalance,
 					PostBalance:   tx.PostBalance,
 					Nonce:         tx.Nonce,
+					Version:       tx.Version,
 				})
 			} else {
 				statusText := "ĐANG CHỜ (MEMPOOL)"
@@ -4633,8 +4882,8 @@ func (s *RPCServer) handleRecentTransactions(w http.ResponseWriter, r *http.Requ
 					statusCode = 0
 				}
 
-				errMsg := tx.ErrorMessage
-				if statusCode != 0 && errMsg == "" {
+				errMsg := strings.TrimSpace(tx.ErrorMessage)
+				if statusCode != 0 && (errMsg == "" || (statusCode != 99 && strings.Contains(errMsg, "WAITING_FOR_BUS"))) {
 					errMsg = s.getTxStatusMessage(statusCode)
 				}
 
@@ -4654,6 +4903,7 @@ func (s *RPCServer) handleRecentTransactions(w http.ResponseWriter, r *http.Requ
 					PrevBalance:   tx.PrevBalance,
 					PostBalance:   tx.PostBalance,
 					Nonce:         tx.Nonce,
+					Version:       tx.Version,
 				})
 			}
 		}
@@ -4689,12 +4939,23 @@ func (s *RPCServer) handleGetTxDetail(w http.ResponseWriter, r *http.Request) {
 		statCode = 1
 	}
 
-	// [MEMPOOL-PURGE-UI-FIX] Nếu Rust báo pending (0) nhưng mempool thực tế không chứa giao dịch này,
-	// và nó cũng chưa vào block (BlockHeight == 0), thì nó đã bị đào thải/xóa khỏi Mempool!
-	if statCode == 0 && tx.BlockHeight == 0 && s.netMgr != nil && s.netMgr.Mempool != nil {
-		if mp, ok := s.netMgr.Mempool.(*node_p2p.Mempool); ok {
-			if _, exists := mp.GetTransaction(tx.TxID); !exists {
-				statCode = 3 // Sai số thứ tự giao dịch (Nonce Mismatch)
+	// [MEMPOOL-PURGE-UI-FIX] Bảo toàn mã lỗi Rust thực tế (101..114, 998, 999) và trạng thái chờ TxBus (99),
+	// chỉ suy đoán Nonce Mismatch (3) nếu giao dịch không còn trên TxBus lẫn Mempool và cũng chưa từng mang mã lỗi riêng.
+	if statCode == 0 && tx.BlockHeight == 0 {
+		if tx.Status >= 2 && tx.Status != 99 {
+			statCode = tx.Status
+		} else if s.netMgr != nil && s.netMgr.Mempool != nil {
+			if mp, ok := s.netMgr.Mempool.(*node_p2p.Mempool); ok {
+				_, inMempool := mp.GetTransaction(tx.TxID)
+				if !inMempool {
+					if tx.Status == 99 && mp.IsInFlight(tx.TxID) {
+						statCode = 99
+					} else {
+						statCode = 3 // Sai số thứ tự giao dịch hoặc bị đào thải khỏi Mempool
+					}
+				} else if tx.Status == 99 {
+					statCode = 99
+				}
 			}
 		}
 	}
@@ -4702,7 +4963,10 @@ func (s *RPCServer) handleGetTxDetail(w http.ResponseWriter, r *http.Request) {
 	status := s.getTxStatusText(statCode, confs, finalized)
 	errDetail := ""
 	if statCode != 1 && statCode != 0 {
-		errDetail = s.getTxStatusMessage(statCode)
+		errDetail = strings.TrimSpace(tx.ErrorMessage)
+		if errDetail == "" || (statCode != 99 && strings.Contains(errDetail, "WAITING_FOR_BUS")) {
+			errDetail = s.getTxStatusMessage(statCode)
+		}
 	} else if statCode != 1 && tx.ErrorMessage != "" {
 		errDetail = tx.ErrorMessage
 	}
@@ -4721,6 +4985,7 @@ func (s *RPCServer) handleGetTxDetail(w http.ResponseWriter, r *http.Request) {
 		StatusCode:    statCode,
 		ErrorMessage:  errDetail,
 		Nonce:         tx.Nonce,
+		Version:       tx.Version,
 		Direction:     s.getTxDirection(tx),
 		PrevBalance:   iif64(s_prev > 0 || s_post > 0, s_prev, tx.PrevBalance),
 		PostBalance:   iif64(s_prev > 0 || s_post > 0, s_post, tx.PostBalance),
@@ -4967,7 +5232,10 @@ func (s *RPCServer) handleAddressHistory(w http.ResponseWriter, r *http.Request)
 		status := s.getTxStatusText(statCode, confs, finalized)
 		errDetail := ""
 		if statCode != 1 && statCode != 0 {
-			errDetail = s.getTxStatusMessage(statCode)
+			errDetail = strings.TrimSpace(tx.ErrorMessage)
+			if errDetail == "" || (statCode != 99 && strings.Contains(errDetail, "WAITING_FOR_BUS")) {
+				errDetail = s.getTxStatusMessage(statCode)
+			}
 		} else if statCode != 1 && tx.ErrorMessage != "" {
 			errDetail = tx.ErrorMessage
 		}
@@ -4998,6 +5266,7 @@ func (s *RPCServer) handleAddressHistory(w http.ResponseWriter, r *http.Request)
 				ReceiverPrev:  iif64(r_prev > 0 || r_post > 0, r_prev, 0),
 				ReceiverPost:  iif64(r_prev > 0 || r_post > 0, r_post, 0),
 				Nonce:         tx.Nonce,
+				Version:       tx.Version,
 			},
 		})
 	}
@@ -5633,15 +5902,28 @@ func (s *RPCServer) handleWalletCreate(w http.ResponseWriter, r *http.Request) {
 		Name       string `json:"name"`
 		Password   string `json:"password"`
 		Passphrase string `json:"passphrase"`
+		WalletType string `json:"wallet_type"` // "standard"/"ed25519" (mặc định) hoặc "quantum"/"mldsa65"
 	}
-	json.NewDecoder(r.Body).Decode(&req)
-	mnemonic, addr, err := s.walletMgr.CreateWallet(req.Name, req.Password, req.Passphrase)
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&req); err != nil {
+		http.Error(w, "Payload JSON không hợp lệ: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	mnemonic, addr, keyType, err := s.walletMgr.CreateWalletWithType(req.Name, req.Password, req.Passphrase, req.WalletType)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	txVersion := uint64(1)
+	if keyType == internal.KeyTypeMLDSA65 {
+		txVersion = 2
+	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"mnemonic": mnemonic, "address": "0x" + addr})
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"mnemonic":   mnemonic,
+		"address":    "0x" + addr,
+		"key_type":   keyType,
+		"tx_version": txVersion,
+	})
 
 	// [V4.2 AUTOMATION] Kích hoạt quét lại lịch sử để cập nhật các giao dịch cho ví mới
 	go s.recoverHistory()
@@ -5653,43 +5935,93 @@ func (s *RPCServer) handleWalletRestore(w http.ResponseWriter, r *http.Request) 
 		Name       string `json:"name"`
 		Password   string `json:"password"`
 		Passphrase string `json:"passphrase"`
+		WalletType string `json:"wallet_type"` // "standard"/"ed25519" (mặc định) hoặc "quantum"/"mldsa65"
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
-	addr, err := s.walletMgr.RestoreWallet(req.Mnemonic, req.Name, req.Password, req.Passphrase)
+	addr, keyType, err := s.walletMgr.RestoreWalletWithType(req.Mnemonic, req.Name, req.Password, req.Passphrase, req.WalletType)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
+	}
+	txVersion := uint64(1)
+	if keyType == internal.KeyTypeMLDSA65 {
+		txVersion = 2
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"address": "0x" + addr})
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"address":    "0x" + addr,
+		"key_type":   keyType,
+		"tx_version": txVersion,
+	})
+
+	// Khôi phục lịch sử giao dịch cho ví vừa phục hồi mà không cần khởi động lại node
+	go s.recoverHistory()
 }
 
 func (s *RPCServer) handleWalletPreview(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Mnemonic   string `json:"mnemonic"`
 		Passphrase string `json:"passphrase"`
+		WalletType string `json:"wallet_type"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
-	addr, _ := s.walletMgr.DeriveAddressOnly(req.Mnemonic, req.Passphrase)
+	addr, keyType, _ := s.walletMgr.DeriveAddressWithType(req.Mnemonic, req.Passphrase, req.WalletType)
+	edAddr, pqAddr, _ := s.walletMgr.DeriveDualAddresses(req.Mnemonic, req.Passphrase)
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"address": addr,
-		"valid":   bip39.IsMnemonicValid(req.Mnemonic),
+		"address":         addr,
+		"ed25519_address": edAddr,
+		"quantum_address": pqAddr,
+		"key_type":        keyType,
+		"valid":           bip39.IsMnemonicValid(internal.NormalizeMnemonic(req.Mnemonic)),
+	})
+}
+
+// handleWalletExportPubkey trích xuất khóa công khai (32B Ed25519 hoặc 1952B ML-DSA-65) sau khi xác thực mật khẩu ví cục bộ.
+// Tại sao: Hỗ trợ công cụ ký ngoại tuyến và kiểm tra ví lượng tử lấy sender_pubkey mà tuyệt đối không phơi lộ Seed hay Private Key.
+func (s *RPCServer) handleWalletExportPubkey(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	var req struct {
+		Address  string `json:"address"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024)).Decode(&req); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "Payload JSON không hợp lệ"})
+		return
+	}
+	wal, pubHex, err := s.walletMgr.DerivePublicKeyHex(req.Address, req.Password)
+	if err != nil {
+		w.WriteHeader(http.StatusUnauthorized)
+		json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": err.Error()})
+		return
+	}
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"success":     true,
+		"name":        wal.Name,
+		"address":     "0x" + wal.Address,
+		"key_type":    wal.EffectiveKeyType(),
+		"tx_version":  wal.TxVersion(),
+		"public_key":  "0x" + pubHex,
+		"pubkey_size": len(pubHex) / 2,
 	})
 }
 
 func (s *RPCServer) handleWalletList(w http.ResponseWriter, r *http.Request) {
 	wallets, _ := s.walletMgr.ListWallets()
+	for i := range wallets {
+		wallets[i].KeyType = wallets[i].EffectiveKeyType()
+	}
 
 	// [V3.0 TACTICAL] Tự động thêm Ví Đào (Miner Reward) vào danh sách để UI hiển thị số dư
 	minerAddrHex := hex.EncodeToString(s.minerAddr)
@@ -5706,6 +6038,7 @@ func (s *RPCServer) handleWalletList(w http.ResponseWriter, r *http.Request) {
 		minerWallet := internal.Wallet{
 			Name:    "Ví Đào (Miner Reward)",
 			Address: minerAddrHex,
+			KeyType: internal.KeyTypeEd25519,
 		}
 		wallets = append([]internal.Wallet{minerWallet}, wallets...)
 	}
@@ -5738,22 +6071,57 @@ func (s *RPCServer) handleFeeCalculate(w http.ResponseWriter, r *http.Request) {
 	amountFloat, _ := strconv.ParseFloat(amountStr, 64)
 	amountVNT := uint64(amountFloat * 100_000_000)
 
-	// [V1.3.1 - PHỤ LỤC H] Lấy phí khuyến nghị dựa trên độ tắc nghẽn của Mempool
-	recommended := s.netMgr.GetMempool().GetRecommendedFee(amountVNT)
-
-	// Trả về phí dựa trên lựa chọn người dùng (250/500/1000)
-	baseFeeStr := r.URL.Query().Get("base_fee")
-	baseFee, _ := strconv.ParseUint(baseFeeStr, 10, 64)
-	if baseFee == 0 {
-		baseFee = recommended // Mặc định dùng phí khuyến nghị nếu chưa chọn
+	// Xác định phiên bản giao dịch (V1 Ed25519 mặc định, hoặc V2 PQC x3 qua ?version=2 / ?wallet_type=quantum / ?sender=...)
+	txVersion := uint64(1)
+	if verStr := strings.TrimSpace(r.URL.Query().Get("version")); verStr == "2" {
+		txVersion = 2
+	} else if wt := strings.TrimSpace(r.URL.Query().Get("wallet_type")); wt != "" {
+		if internal.NormalizeKeyType(wt) == internal.KeyTypeMLDSA65 {
+			txVersion = 2
+		}
+	} else if sender := strings.TrimSpace(r.URL.Query().Get("sender")); sender != "" && s.walletMgr != nil {
+		if wal, err := s.walletMgr.LoadWallet(sender); err == nil {
+			txVersion = wal.TxVersion()
+		}
 	}
 
-	// [V1.19 - HOTFIX] Mọi giao dịch bình đẳng. Loại bỏ Anti-Spam floor 500 VNT cho Nano-dust.
+	// [V1.3.1 - PHỤ LỤC H] Lấy phí khuyến nghị dựa trên độ tắc nghẽn của Mempool và nhân hệ số theo phiên bản
+	baseRecommended := node_p2p.FeeStandard
+	if s.netMgr != nil && s.netMgr.GetMempool() != nil {
+		baseRecommended = s.netMgr.GetMempool().GetRecommendedFee(amountVNT)
+	}
+	recommended := node_p2p.NormalizeFeeForVersion(baseRecommended, txVersion)
+
+	baseFeeStr := r.URL.Query().Get("base_fee")
+	baseFee, _ := strconv.ParseUint(baseFeeStr, 10, 64)
+	var fee uint64
+	if baseFee == 0 {
+		fee = recommended
+	} else {
+		fee = node_p2p.NormalizeFeeForVersion(baseFee, txVersion)
+	}
+
+	multiplier := uint64(1)
+	tiers := []uint64{node_p2p.FeeStandard, node_p2p.FeePriority, node_p2p.FeeVIP}
+	if txVersion == 2 {
+		multiplier = node_p2p.PqcFeeMultiplier
+		tiers = []uint64{node_p2p.FeePqcStandard, node_p2p.FeePqcPriority, node_p2p.FeePqcVIP}
+	}
+
+	nextHeight := uint64(1)
+	if s.bridge != nil {
+		nextHeight = s.bridge.GetCurrentVersion() + 1
+	}
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]uint64{
-		"fee":         baseFee,
-		"recommended": recommended,
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"fee":                 fee,
+		"recommended":         recommended,
+		"tx_version":          txVersion,
+		"fee_multiplier":      multiplier,
+		"tiers":               tiers,
+		"pqc_active":          node_p2p.IsPqcActive(nextHeight),
+		"pqc_hardfork_height": node_p2p.PqcHardforkHeight,
 	})
 }
 
@@ -5791,7 +6159,28 @@ func (s *RPCServer) SubmitTransaction(ctx context.Context, tx *pb_block.Transact
 		return nil, fmt.Errorf("Giao dịch không hợp lệ (Null Payload)")
 	}
 	if tx.Sender == nil || len(tx.Sender.Value) != 32 || tx.Receiver == nil || len(tx.Receiver.Value) != 32 {
-		return nil, fmt.Errorf("Địa chỉ Ví (Sender/Receiver) sai định dạng hoặc không chuẩn Ed25519")
+		return nil, fmt.Errorf("Địa chỉ Ví (Sender/Receiver) sai định dạng (yêu cầu đúng 32 bytes)")
+	}
+	if tx.Version == 0 {
+		tx.Version = 1
+	}
+	if tx.Version != 1 && tx.Version != 2 {
+		return nil, fmt.Errorf("Phiên bản giao dịch không được hỗ trợ (Version=%d)", tx.Version)
+	}
+	if tx.Version == 2 {
+		nextHeight := uint64(1)
+		if s.bridge != nil {
+			nextHeight = s.bridge.GetCurrentVersion() + 1
+		}
+		if !node_p2p.IsPqcActive(nextHeight) {
+			return nil, fmt.Errorf("[PQC_NOT_ACTIVATED] Giao dịch Kháng Lượng Tử (ML-DSA-65 / Version 2) sẽ được kích hoạt khi sẵn sàng cho việc fork mạng lưới để tích hợp lượng tử")
+		}
+	}
+	if !node_p2p.IsValidFeeForVersion(tx.Fee, tx.Version) {
+		return nil, fmt.Errorf("Mức phí giao dịch không hợp lệ (%d VNT cho Version %d)", tx.Fee, tx.Version)
+	}
+	if !node_p2p.VerifySignatureNative(tx) {
+		return nil, fmt.Errorf("Chữ ký giao dịch không hợp lệ (Signature Verification Failed - Version %d)", tx.Version)
 	}
 
 	// [LAYER 3 SECURITY] Chống khủng bố (Anti-Overflow & Zero-spam)
@@ -7582,7 +7971,7 @@ func (s *RPCServer) walletGate(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// handleSendRawTx: Nhận giao dịch signed offline từ ví client và phát sóng lên mempool
+// handleSendRawTx: Nhận giao dịch signed offline từ ví client (hỗ trợ cả V1 Ed25519 và V2 ML-DSA-65) và phát sóng lên mempool
 func (s *RPCServer) handleSendRawTx(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
@@ -7597,14 +7986,43 @@ func (s *RPCServer) handleSendRawTx(w http.ResponseWriter, r *http.Request) {
 		RecentBlockHash string `json:"recent_block_hash"`
 		ChainId         uint64 `json:"chain_id"`
 		Signature       string `json:"signature"`
+		SenderPubkey    string `json:"sender_pubkey"` // [PQC-V2] Khóa công khai ML-DSA-65 1952 bytes (hex)
 	}
 
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+	// Nâng giới hạn JSON body lên 32 KB (từ 4 KB) để chứa đủ chữ ký 3309 bytes + pubkey 1952 bytes dạng hex (~11 KB) của giao dịch PQC V2
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]string{"status": "Error", "message": "JSON request body không hợp lệ: " + err.Error()})
 		return
 	}
 	defer r.Body.Close()
+
+	txVersion := req.Version
+	if txVersion == 0 {
+		txVersion = 1
+	}
+	if txVersion != 1 && txVersion != 2 {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"status": "Error", "error_code": "INVALID_VERSION", "message": "Phiên bản giao dịch không hợp lệ (chỉ hỗ trợ 1 hoặc 2)"})
+		return
+	}
+
+	if txVersion == 2 {
+		nextHeight := uint64(1)
+		if s.bridge != nil {
+			nextHeight = s.bridge.GetCurrentVersion() + 1
+		}
+		if !node_p2p.IsPqcActive(nextHeight) {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"status":              "Error",
+				"error_code":          "PQC_NOT_ACTIVATED",
+				"pqc_hardfork_height": node_p2p.PqcHardforkHeight,
+				"message":             "Giao dịch Kháng Lượng Tử (ML-DSA-65 / Version 2) sẽ được kích hoạt khi sẵn sàng cho việc fork mạng lưới để tích hợp lượng tử.",
+			})
+			return
+		}
+	}
 
 	senderHex := strings.TrimPrefix(req.Sender, "0x")
 	receiverHex := strings.TrimPrefix(req.Receiver, "0x")
@@ -7633,43 +8051,103 @@ func (s *RPCServer) handleSendRawTx(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sigBytes, err := hex.DecodeString(sigHex)
-	if err != nil || len(sigBytes) != 64 {
+	var senderPubkeyBytes []byte
+	if txVersion == 2 {
+		if err != nil || len(sigBytes) != node_p2p.MLDSA65SignatureSize {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]string{"status": "Error", "message": "Chữ ký ML-DSA-65 không hợp lệ (Phải là 3309 bytes hex)"})
+			return
+		}
+		pkHex := strings.TrimPrefix(req.SenderPubkey, "0x")
+		senderPubkeyBytes, err = hex.DecodeString(pkHex)
+		if err != nil || len(senderPubkeyBytes) != node_p2p.MLDSA65PublicKeySize {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]string{"status": "Error", "message": "Khóa công khai sender_pubkey ML-DSA-65 không hợp lệ (Phải là 1952 bytes hex)"})
+			return
+		}
+		derivedAddr, addrErr := node_p2p.DeriveMLDSA65Address(senderPubkeyBytes)
+		if addrErr != nil || !bytes.Equal(derivedAddr, senderBytes) {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]string{"status": "Error", "message": "Khóa công khai sender_pubkey không khớp với địa chỉ người gửi"})
+			return
+		}
+	} else {
+		if strings.TrimSpace(req.SenderPubkey) != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]string{"status": "Error", "message": "Giao dịch Version 1 (Ed25519) không được phép đính kèm sender_pubkey"})
+			return
+		}
+		if err != nil || len(sigBytes) != 64 {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]string{"status": "Error", "message": "Chữ ký signature không hợp lệ (Phải là 64 bytes hex)"})
+			return
+		}
+	}
+
+	if req.Amount == 0 || req.Amount > 2100000000000000 {
 		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]string{"status": "Error", "message": "Chữ ký signature không hợp lệ (Phải là 64 bytes hex)"})
+		json.NewEncoder(w).Encode(map[string]string{"status": "Error", "error_code": "AMOUNT_OVERFLOW", "message": "Số tiền chuyển không hợp lệ (Phải > 0 và không vượt quá tổng cung 21,000,000 GO)"})
+		return
+	}
+
+	if req.ChainId != 25062025 {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{
+			"status":     "Error",
+			"error_code": "INVALID_CHAIN_ID",
+			"message":    fmt.Sprintf("Sai Chain ID (%d): Mạng YonaCode Mainnet yêu cầu Chain ID = 25062025", req.ChainId),
+		})
+		return
+	}
+
+	if bytes.Equal(senderBytes, receiverBytes) {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"status": "Error", "error_code": "SELF_TRANSFER", "message": "Không thể tự chuyển tiền cho chính mình"})
 		return
 	}
 
 	// [RATE LIMIT CHECK] Chống Spam giao dịch
 	if !s.allowTransactions(senderHex, 1) {
 		w.WriteHeader(http.StatusTooManyRequests)
-		json.NewEncoder(w).Encode(map[string]string{"status": "Error", "message": "Rate limit exceeded. Quá nhiều giao dịch từ địa chỉ này."})
+		json.NewEncoder(w).Encode(map[string]string{"status": "Error", "error_code": "RATE_LIMITED", "message": "Rate limit exceeded. Quá nhiều giao dịch từ địa chỉ này."})
 		return
 	}
 
-	// [VALIDATE FEE] Mức phí 3 tầng cố định: 250, 500, hoặc 1000 VNT
-	if !s.bridge.IsValidFee(req.Fee) {
+	// Tuần tự hóa kiểm tra nonce/số dư và đẩy TxBus theo từng ví gửi để chống trùng Nonce khi gửi song song
+	releaseSenderLock := s.acquireSenderLock(senderHex)
+	defer releaseSenderLock()
+
+	// [VALIDATE FEE] Mức phí 3 tầng cố định theo phiên bản: V1 (250/500/1000) hoặc V2 PQC x3 (750/1500/3000 VNT)
+	if !node_p2p.IsValidFeeForVersion(req.Fee, txVersion) {
 		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]string{"status": "Error", "message": "Mức phí không hợp lệ. Phải là 250, 500 hoặc 1000 VNT."})
+		feeMsg := "Mức phí không hợp lệ. Phải là 250, 500 hoặc 1000 VNT."
+		if txVersion == 2 {
+			feeMsg = "Mức phí giao dịch Kháng Lượng Tử (ML-DSA-65) không hợp lệ. Phải là 750, 1500 hoặc 3000 VNT (x3 mức phí chuẩn)."
+		}
+		json.NewEncoder(w).Encode(map[string]string{"status": "Error", "error_code": "INVALID_FEE", "message": feeMsg})
 		return
 	}
 
-	// [NANO-DUST GUARD] Nếu số tiền chuyển < 10 VNT, yêu cầu phí tối thiểu 500 VNT (Priority)
-	if req.Amount < 10 && req.Fee < 500 {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]string{"status": "Error", "message": "Giao dịch quá nhỏ (< 10 VNT) yêu cầu phí tối thiểu PRIORITY (500 VNT)."})
-		return
-	}
-
-	// [BALANCE CHECK] Kiểm tra số dư spendable
+	// [BALANCE CHECK] Kiểm tra số dư spendable bao gồm cả phí khởi tạo tài khoản mới (1000 VNT) và chống tràn số uint64
 	spendable := s.bridge.GetSpendableBalance(senderBytes)
 	mempoolPending := s.netMgr.Mempool.GetPendingSpend(senderHex)
-	totalNeeded := req.Amount + req.Fee
+	creationFee := uint64(0)
+	recBal := s.bridge.GetBalance(nil, receiverBytes, uint32(s.bridge.GetCurrentVersion()))
+	recNonce := s.bridge.GetNonce(nil, receiverBytes)
+	if recBal == 0 && recNonce == 0 {
+		creationFee = 1000
+	}
+	totalNeeded := req.Amount + req.Fee + creationFee
 
-	if spendable < (mempoolPending + totalNeeded) {
+	if spendable < totalNeeded || spendable-totalNeeded < mempoolPending {
+		deficit := (totalNeeded - spendable) + mempoolPending
+		if spendable >= totalNeeded {
+			deficit = mempoolPending - (spendable - totalNeeded)
+		}
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"status":  "Error",
-			"message": fmt.Sprintf("Số dư khả dụng không đủ. Cần thêm: %.8f BTC_Z", float64(mempoolPending+totalNeeded-spendable)/1e8),
+			"message": fmt.Sprintf("Số dư khả dụng không đủ. Cần thêm: %.8f BTC_Z", float64(deficit)/1e8),
 		})
 		return
 	}
@@ -7688,7 +8166,7 @@ func (s *RPCServer) handleSendRawTx(w http.ResponseWriter, r *http.Request) {
 
 	// [RECONSTRUCT PB TRANSACTION]
 	tx := &pb_block.Transaction{
-		Version: req.Version,
+		Version: txVersion,
 		Sender: &pb_block.Address{
 			Value: senderBytes,
 		},
@@ -7703,7 +8181,8 @@ func (s *RPCServer) handleSendRawTx(w http.ResponseWriter, r *http.Request) {
 		Signature: &pb_block.Signature{
 			Value: sigBytes,
 		},
-		ChainId: req.ChainId,
+		ChainId:      req.ChainId,
+		SenderPubkey: senderPubkeyBytes,
 	}
 
 	// [VERIFY SIGNATURE NATIVE GO]
@@ -7723,13 +8202,42 @@ func (s *RPCServer) handleSendRawTx(w http.ResponseWriter, r *http.Request) {
 	s.txTrackerMu.Lock()
 	if tracked, exists := s.txTracker[txHashStr]; exists {
 		tracked.Status = 99
+		tracked.Version = txVersion
 		tracked.ErrorMessage = s.getTxStatusMessage(99)
 	}
 	s.txTrackerMu.Unlock()
 	s.triggerSave()
 
-	// Gửi vào hàng đợi mempool
-	s.netMgr.Mempool.PushToTxBus(txBytes, true)
+	// Gửi vào hàng đợi mempool kèm đặt chỗ Nonce/Spend trong TxBus
+	pushedToBus := false
+	if s.netMgr != nil && s.netMgr.Mempool != nil {
+		if mp, ok := s.netMgr.Mempool.(*node_p2p.Mempool); ok {
+			pushedToBus = mp.PushToTxBusReserved(txHashStr, senderHex, req.Nonce, totalNeeded, txBytes, true)
+		} else {
+			pushedToBus = s.netMgr.Mempool.PushToTxBus(txBytes, true)
+		}
+	}
+	if !pushedToBus {
+		s.txTrackerMu.Lock()
+		if tracked, exists := s.txTracker[txHashStr]; exists {
+			tracked.Status = 10
+			tracked.ErrorMessage = "Hàng đợi Mempool (TxBus) đang quá tải."
+		}
+		s.txTrackerMu.Unlock()
+		s.triggerSave()
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"status":     "Error",
+			"error_code": "TX_BUS_FULL",
+			"message":    "Hàng đợi giao dịch (TxBus) đang quá tải, vui lòng thử lại.",
+		})
+		return
+	}
+	s.balanceCacheMu.Lock()
+	delete(s.balanceCache, senderHex)
+	s.balanceCacheMu.Unlock()
 
 	log.Printf("[RPC-SEND-RAW] ✅ Nhận thành công giao dịch signed offline %s từ ví client.", safeShortID(txHashStr))
 	json.NewEncoder(w).Encode(map[string]interface{}{
@@ -7742,21 +8250,24 @@ func (s *RPCServer) handlePrepareUnsignedTx(w http.ResponseWriter, r *http.Reque
 	w.Header().Set("Content-Type", "application/json")
 
 	var req struct {
-		Sender   string `json:"sender"`
-		Receiver string `json:"receiver"`
-		Amount   uint64 `json:"amount"`
+		Version      uint64 `json:"version"`
+		Sender       string `json:"sender"`
+		Receiver     string `json:"receiver"`
+		Amount       uint64 `json:"amount"`
+		BaseFee      uint64 `json:"base_fee"`      // Tùy chọn tầng phí (V1: 250/500/1000, V2 PQC: 750/1500/3000)
+		SenderPubkey string `json:"sender_pubkey"` // Tùy chọn cho giao dịch PQC V2 ký offline
 	}
 
-	if err := json.NewDecoder(io.LimitReader(r.Body, 2048)).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "JSON request body không hợp lệ: " + err.Error()})
 		return
 	}
 	defer r.Body.Close()
 
-	if req.Amount == 0 {
+	if req.Amount == 0 || req.Amount > 2100000000000000 {
 		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "Số tiền chuyển phải lớn hơn 0"})
+		json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "Số tiền chuyển phải lớn hơn 0 và không vượt quá tổng cung 21,000,000 GO"})
 		return
 	}
 
@@ -7776,51 +8287,123 @@ func (s *RPCServer) handlePrepareUnsignedTx(w http.ResponseWriter, r *http.Reque
 		json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "Địa chỉ người nhận không hợp lệ (cần 32 bytes hex)"})
 		return
 	}
-
-	// 1. Số dư và Nonce hiện tại từ Sổ cái
-	senderBal := s.bridge.GetBalance(nil, senderBytes, uint32(s.bridge.GetCurrentVersion()))
-	currentNonce := s.bridge.GetNonce(nil, senderBytes)
-
-	// 2. Tính Creation Fee nếu ví nhận chưa có trên Sổ cái
-	creationFee := uint64(0)
-	recBal := s.bridge.GetBalance(nil, receiverBytes, uint32(s.bridge.GetCurrentVersion()))
-	recNonce := s.bridge.GetNonce(nil, receiverBytes)
-	if recBal == 0 && recNonce == 0 {
-		creationFee = 1000 // 1000 VNT Creation Fee
+	if bytes.Equal(senderBytes, receiverBytes) {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error_code": "SELF_TRANSFER", "error": "Không thể tự chuyển tiền cho chính địa chỉ ví gửi"})
+		return
 	}
 
-	baseFee := uint64(250)
+	txVersion := req.Version
+	if txVersion == 0 {
+		txVersion = 1
+		if s.walletMgr != nil {
+			if wal, err := s.walletMgr.LoadWallet(senderHex); err == nil {
+				txVersion = wal.TxVersion()
+			}
+		}
+	}
+	if txVersion != 1 && txVersion != 2 {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "Phiên bản giao dịch không hợp lệ (chỉ hỗ trợ 1 hoặc 2)"})
+		return
+	}
+
+	var senderPubkeyBytes []byte
+	if txVersion == 2 {
+		if strings.TrimSpace(req.SenderPubkey) == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"success": false,
+				"error":   "Giao dịch Kháng Lượng Tử (Version 2) bắt buộc cung cấp sender_pubkey (1952 bytes hex) để tính toán signing_hash chính xác",
+			})
+			return
+		}
+		pkHex := strings.TrimPrefix(strings.TrimSpace(req.SenderPubkey), "0x")
+		senderPubkeyBytes, err = hex.DecodeString(pkHex)
+		if err != nil || len(senderPubkeyBytes) != node_p2p.MLDSA65PublicKeySize {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "Khóa công khai sender_pubkey ML-DSA-65 không hợp lệ (cần 1952 bytes hex)"})
+			return
+		}
+		derivedAddr, addrErr := node_p2p.DeriveMLDSA65Address(senderPubkeyBytes)
+		if addrErr != nil || !bytes.Equal(derivedAddr, senderBytes) {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "Khóa công khai sender_pubkey ML-DSA-65 không khớp với địa chỉ người gửi"})
+			return
+		}
+	} else if strings.TrimSpace(req.SenderPubkey) != "" {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "Giao dịch Version 1 (Ed25519) không được đính kèm sender_pubkey"})
+		return
+	}
+
+	// 1. Số dư khả dụng (loại trừ phần thưởng chưa trưởng thành và số tiền đang chờ trong Mempool/TxBus) và Nonce hiện tại
+	senderSpendable := uint64(0)
+	currentNonce := uint64(0)
+	mempoolPending := uint64(0)
+	highest := uint64(0)
+	creationFee := uint64(0)
+
+	if s.bridge != nil {
+		highest = s.bridge.GetCurrentVersion()
+		senderSpendable = s.bridge.GetSpendableBalance(senderBytes)
+		currentNonce = s.bridge.GetNonce(nil, senderBytes)
+		recBal := s.bridge.GetBalance(nil, receiverBytes, uint32(highest))
+		recNonce := s.bridge.GetNonce(nil, receiverBytes)
+		if recBal == 0 && recNonce == 0 {
+			creationFee = 1000 // 1000 VNT Creation Fee
+		}
+	}
+	if s.netMgr != nil && s.netMgr.Mempool != nil {
+		mempoolPending = s.netMgr.Mempool.GetPendingSpend(senderHex)
+	}
+
+	availableSpendable := uint64(0)
+	if senderSpendable > mempoolPending {
+		availableSpendable = senderSpendable - mempoolPending
+	}
+
+	baseFee := req.BaseFee
+	if baseFee != 0 {
+		if !node_p2p.IsValidFeeForVersion(baseFee, txVersion) {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"success":    false,
+				"error_code": "INVALID_FEE",
+				"error":      fmt.Sprintf("Mức phí %d VNT không hợp lệ cho Version %d", baseFee, txVersion),
+			})
+			return
+		}
+	} else {
+		baseFee = node_p2p.NormalizeFeeForVersion(node_p2p.FeeStandard, txVersion)
+	}
+
+	feeMultiplier := uint64(1)
+	if txVersion == 2 {
+		feeMultiplier = node_p2p.PqcFeeMultiplier
+	}
 	displayFee := baseFee + creationFee
 	totalCost := req.Amount + displayFee
 
-	if senderBal < totalCost {
+	if availableSpendable < totalCost {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{
-			"success": false,
-			"error":   fmt.Sprintf("Số dư không đủ: Hiện có %.8f GO, cần %.8f GO (chuyển %.8f GO + phí %.8f GO)", float64(senderBal)/1e8, float64(totalCost)/1e8, float64(req.Amount)/1e8, float64(displayFee)/1e8),
+			"success":    false,
+			"error_code": "INSUFFICIENT_BALANCE",
+			"error":      fmt.Sprintf("Số dư khả dụng không đủ: Hiện có %.8f GO, cần %.8f GO (chuyển %.8f GO + phí %.8f GO)", float64(availableSpendable)/1e8, float64(totalCost)/1e8, float64(req.Amount)/1e8, float64(displayFee)/1e8),
 		})
 		return
 	}
 
-	// 3. Dự phóng Nonce tính tới các giao dịch đang chờ trong Mempool Go
+	// 3. Dự phóng Nonce tính tới các giao dịch đang chờ trong Mempool & TxBus Go (không bị cắt 100 phần tử)
 	expectedNonce := currentNonce
 	if s.netMgr != nil && s.netMgr.Mempool != nil {
-		pendingTxs := s.netMgr.Mempool.GetPendingTxList()
-		senderCleanStr := strings.ToLower(senderHex)
-		for _, p := range pendingTxs {
-			pSenderClean := strings.ToLower(strings.TrimPrefix(p.Sender, "0x"))
-			if pSenderClean == senderCleanStr {
-				if p.Nonce >= expectedNonce {
-					expectedNonce = p.Nonce + 1
-				}
-			}
-		}
+		expectedNonce = s.netMgr.Mempool.GetExpectedNonce(senderHex, currentNonce)
 	}
 
 	// 4. Lấy Recent Block Hash chuẩn Canonical từ Khối đỉnh hiện tại
-	highest := s.bridge.GetCurrentVersion()
 	recentBlockHash := make([]byte, 32)
-	if highest > 0 {
+	if highest > 0 && s.bridge != nil {
 		blockRaw := s.bridge.GetBlock(highest)
 		if blockRaw != nil {
 			var block pb_block.Block
@@ -7836,7 +8419,7 @@ func (s *RPCServer) handlePrepareUnsignedTx(w http.ResponseWriter, r *http.Reque
 
 	nowTs := uint64(time.Now().Unix())
 	tx := &pb_block.Transaction{
-		Version:         1,
+		Version:         txVersion,
 		Sender:          &pb_block.Address{Value: senderBytes},
 		Receiver:        &pb_block.Address{Value: receiverBytes},
 		Amount:          req.Amount,
@@ -7845,25 +8428,29 @@ func (s *RPCServer) handlePrepareUnsignedTx(w http.ResponseWriter, r *http.Reque
 		Timestamp:       nowTs,
 		RecentBlockHash: recentBlockHash,
 		ChainId:         25062025,
+		SenderPubkey:    senderPubkeyBytes,
 	}
 
 	signingHash := node_p2p.GetSigningHashNative(tx)
 
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"success":           true,
-		"signing_hash":      "0x" + hex.EncodeToString(signingHash),
-		"version":           1,
-		"sender":            "0x" + senderHex,
-		"receiver":          "0x" + receiverHex,
-		"amount":            req.Amount,
-		"fee":               baseFee,
-		"creation_fee":      creationFee,
-		"total_cost":        totalCost,
-		"nonce":             expectedNonce,
-		"timestamp":         nowTs,
-		"recent_block_hash": "0x" + hex.EncodeToString(recentBlockHash),
-		"chain_id":          25062025,
+		"success":             true,
+		"signing_hash":        "0x" + hex.EncodeToString(signingHash),
+		"version":             txVersion,
+		"fee_multiplier":      feeMultiplier,
+		"pqc_active":          node_p2p.IsPqcActive(highest + 1),
+		"pqc_hardfork_height": node_p2p.PqcHardforkHeight,
+		"sender":              "0x" + senderHex,
+		"receiver":            "0x" + receiverHex,
+		"amount":              req.Amount,
+		"fee":                 baseFee,
+		"creation_fee":        creationFee,
+		"total_cost":          totalCost,
+		"nonce":               expectedNonce,
+		"timestamp":           nowTs,
+		"recent_block_hash":   "0x" + hex.EncodeToString(recentBlockHash),
+		"chain_id":            25062025,
 	})
 }
 
@@ -8759,6 +9346,40 @@ func (s *RPCServer) handlePoolMinerToggle(w http.ResponseWriter, r *http.Request
 		"is_pool_mining": true,
 	})
 }
+
+// handleLogLang cho phép xem và chuyển đổi ngôn ngữ log hệ thống (vnm / eng / dual) theo thời gian thực.
+func (s *RPCServer) handleLogLang(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method == http.MethodGet {
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"success": true,
+			"lang":    i18n.GetLang(),
+		})
+		return
+	}
+
+	var req struct {
+		Lang string `json:"lang"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 512)).Decode(&req); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "message": "Invalid JSON payload"})
+		return
+	}
+	if !i18n.SetLang(req.Lang) {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "message": "Supported languages: vnm (vi), eng (en), dual"})
+		return
+	}
+
+	cur := i18n.GetLang()
+	log.Printf("[NODE] Đã chuyển ngôn ngữ log hệ thống sang: %s", cur)
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"success": true,
+		"lang":    cur,
+	})
+}
+
 func (s *RPCServer) handleWalletStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")

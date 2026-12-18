@@ -7,11 +7,9 @@
 
 use btc_genz_scl::state_manager::{
     StateManager, AccountState, MaturingReward,
-    CF_ACC, CF_ACC_HISTORY, CF_BLOCK_BODIES, CF_RECEIPTS, CF_BLOCK_TXS, CF_TOUCHED_ACCS
+    CF_ACC_HISTORY, CF_BLOCK_BODIES, CF_RECEIPTS, CF_BLOCK_TXS, CF_TOUCHED_ACCS
 };
-use btc_genz_scl::AccountSnapshot;
 use tempfile::tempdir;
-use borsh::{BorshSerialize, BorshDeserialize};
 use std::sync::Arc;
 
 /// Hàm tiện ích khởi tạo StateManager trong một RocksDB sandbox tạm thời

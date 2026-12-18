@@ -37,6 +37,10 @@ message Transaction {
 
     // Các trường cũ liên quan đến Cá cược và Ẩn danh bị loại bỏ
     reserved 12 to 20;
+
+    // [PQC-V2] Khóa công khai ML-DSA-65 (1952 bytes) đính kèm cho giao dịch Kháng Lượng Tử (version == 2).
+    // Tại sao đặt tag 21: Tránh vùng reserved 12..20 để tương thích 100% với lịch sử chuỗi và wire bytes cũ.
+    bytes sender_pubkey = 21;
 }
 
 // Danh sách giao dịch trong một khối 20MB

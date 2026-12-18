@@ -1,5 +1,7 @@
 package node_p2p
 
+import "math"
+
 const (
 	DNS_SEED_DOMAIN      = "seed.ghostcoi.com"
 	GUARDIAN_NODE_DOMAIN = "node.ghostcoi.com"
@@ -17,7 +19,66 @@ const (
 	// kích thước khối ở mức 5MB để đảm bảo tính ổn định của node trên mọi môi trường phần cứng.
 	// Mức giới hạn này sẽ được nâng cấp thông qua Hardfork trong tương lai khi mạng lưới ổn định.
 	DefaultBlockMaxSize = 5 * 1024 * 1024
+
+	// --- THAM SỐ KHÁNG LƯỢNG TỬ (PQC ML-DSA-65 / NIST FIPS 204) ---
+	// Bắt buộc đồng nhất 100% với hằng số tại 0_shared_lib/src/crypto_primitives.rs và fee_logic.rs.
+	// GHI CHÚ VẬN HÀNH: PqcHardforkHeight = MaxUint64 (Chế độ chờ kích hoạt - Dormant Mode).
+	// Mã nguồn đã hoàn tất sẵn sàng và sẽ được kích hoạt khi sẵn sàng cho việc fork mạng lưới để tích hợp lượng tử.
+	PqcHardforkHeight    uint64 = math.MaxUint64
+	PqcWalletSeedContext        = "YonaCode PQC ML-DSA-65 Wallet Seed v2"
+	PqcAddressContext           = "YonaCode PQC ML-DSA-65 Address v2"
+	MLDSA65SeedSize             = 32
+	MLDSA65PublicKeySize        = 1952
+	MLDSA65SignatureSize        = 3309
+
+	// Cấu trúc phí giao dịch: V1 (250/500/1000 VNT), V2 PQC nhân 3 lần (750/1500/3000 VNT)
+	FeeStandard      uint64 = 250
+	FeePriority      uint64 = 500
+	FeeVIP           uint64 = 1000
+	PqcFeeMultiplier uint64 = 3
+	FeePqcStandard   uint64 = FeeStandard * PqcFeeMultiplier // 750 VNT
+	FeePqcPriority   uint64 = FeePriority * PqcFeeMultiplier // 1500 VNT
+	FeePqcVIP        uint64 = FeeVIP * PqcFeeMultiplier      // 3000 VNT
 )
+
+// IsPqcActive kiểm tra xem Hardfork Kháng Lượng Tử (TX Version 2) đã được kích hoạt tại chiều cao height hay chưa.
+func IsPqcActive(height uint64) bool {
+	return height >= PqcHardforkHeight
+}
+
+// IsValidFeeForVersion kiểm tra tính hợp lệ của phí giao dịch theo phiên bản (V1: 250/500/1000, V2: 750/1500/3000).
+func IsValidFeeForVersion(fee uint64, txVersion uint64) bool {
+	switch txVersion {
+	case 1:
+		return fee == FeeStandard || fee == FeePriority || fee == FeeVIP
+	case 2:
+		return fee == FeePqcStandard || fee == FeePqcPriority || fee == FeePqcVIP
+	default:
+		return false
+	}
+}
+
+// NormalizeFeeForVersion quy đổi mức phí cơ sở tương ứng cho phiên bản giao dịch (nhân 3 cho V2).
+func NormalizeFeeForVersion(baseFee uint64, txVersion uint64) uint64 {
+	if txVersion == 2 {
+		switch baseFee {
+		case FeeVIP, FeePqcVIP:
+			return FeePqcVIP
+		case FeePriority, FeePqcPriority:
+			return FeePqcPriority
+		default:
+			return FeePqcStandard
+		}
+	}
+	switch baseFee {
+	case FeeVIP:
+		return FeeVIP
+	case FeePriority:
+		return FeePriority
+	default:
+		return FeeStandard
+	}
+}
 
 var BlacklistedMiners = map[string]bool{
 	// Không có miner nào bị cấm. Trả lại quyền tự do cho mạng lưới.

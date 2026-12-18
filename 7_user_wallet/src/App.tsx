@@ -348,6 +348,7 @@ export default function App() {
   const [isNodeConnected, setIsNodeConnected] = useState(false);
 
   // Financial States
+  const [spendableBalance, setSpendableBalance] = useState<number>(0);
   const [balance, setBalance] = useState<number>(0);
   const [txHistory, setTxHistory] = useState<TxHistoryItem[]>([]);
   const [selectedTx, setSelectedTx] = useState<TxHistoryItem | null>(null);
@@ -460,6 +461,9 @@ export default function App() {
       if (res.ok) {
         const data = await res.json();
         const balVal = data.balances && data.balances.btc_z !== undefined ? data.balances.btc_z : (data.balance || 0);
+        const availVal = data.balances && data.balances.available !== undefined
+          ? data.balances.available
+          : (data.balances && data.balances.spendable !== undefined ? data.balances.spendable : balVal);
         const newBal = balVal / 1e8;
         if (balance > 0 && newBal > balance) {
           addNotification({
@@ -469,6 +473,7 @@ export default function App() {
           });
         }
         setBalance(newBal);
+        setSpendableBalance(availVal / 1e8);
         setIsNodeConnected(true);
       }
     } catch (e) {
@@ -1567,7 +1572,24 @@ export default function App() {
                     <span className="text-[11px] font-extrabold text-white uppercase tracking-wider">{str.availableBalance}</span>
                     <button 
                       type="button"
-                      onClick={() => setSendAmount(balance.toString())}
+                      onClick={async () => {
+                        let deductVnt = 250;
+                        const rec = sendReceiver.trim().replace(/^0x/i, '');
+                        if (/^[0-9a-fA-F]{64}$/.test(rec)) {
+                          try {
+                            const r = await fetchWithAuth(`/api/v1/balance/${sendReceiver.trim()}`);
+                            if (r.ok) {
+                              const d = await r.json();
+                              const rBal = d.balances?.btc_z ?? d.balance ?? 0;
+                              const rNonce = d.nonce ?? 0;
+                              if (rBal === 0 && rNonce === 0) deductVnt += 1000;
+                            }
+                          } catch {}
+                        }
+                        const availVnt = Math.round((spendableBalance > 0 || balance === 0 ? spendableBalance : balance) * 1e8);
+                        const maxVnt = Math.max(0, availVnt - deductVnt);
+                        setSendAmount((maxVnt / 1e8).toFixed(8).replace(/\.?0+$/, '') || '0');
+                      }}
                       className="text-[11px] font-black text-white bg-white/20 hover:bg-white/30 border border-white/30 px-3.5 py-1.5 rounded-full shadow-xs active:scale-95 transition-all cursor-pointer shrink-0"
                     >
                       {str.sendAll}

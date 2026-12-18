@@ -114,8 +114,14 @@ var queryBlockCmd = &cobra.Command{
 				if tx.Receiver != nil {
 					receiver = "0x" + hex.EncodeToString(tx.Receiver.Value)
 				}
-				fmt.Printf("  [%d] From: %s | To: %s | Amount: %.8f GO\n", 
-					i, sender, receiver, float64(tx.Amount)/100_000_000)
+				txBadge := "V1·Ed25519"
+				if i == 0 || tx.Amount == 0 {
+					txBadge = "COINBASE"
+				} else if tx.Version == 2 {
+					txBadge = "V2·PQC-ML-DSA-65"
+				}
+				fmt.Printf("  [%d] [%s] From: %s | To: %s | Amount: %.8f GO | Fee: %d VNT\n", 
+					i, txBadge, sender, receiver, float64(tx.Amount)/100_000_000, tx.Fee)
 			}
 		}
 		fmt.Printf("-------------------------------------------\n")
@@ -186,10 +192,20 @@ var queryTxCmd = &cobra.Command{
 						receiverHex := hex.EncodeToString(tx.Receiver.Value)
 						amountBTC := float64(tx.Amount) / 100000000.0
 
+						sigScheme := "Version 1 · Ed25519 (64B Sig)"
+						if tx.Version == 2 {
+							sigLen := 0
+							if tx.Signature != nil {
+								sigLen = len(tx.Signature.Value)
+							}
+							sigScheme = fmt.Sprintf("Version 2 · Kháng Lượng Tử ML-DSA-65 (%dB PK / %dB Sig)", len(tx.SenderPubkey), sigLen)
+						}
+
 						color.Cyan("\n[Dòng tiền - Ledger Flow]:")
+						color.White("   [*] Chuẩn chữ ký:         %s", sigScheme)
 						color.Red("   [-] Người gửi (Sender):   0x%s...", senderHex[:16])
 						color.Green("   [+] Người nhận (Receiver): 0x%s...", receiverHex[:16])
-						color.Yellow("   [=] Số tiền (Amount):     %.8f GO", amountBTC)
+						color.Yellow("   [=] Số tiền (Amount):     %.8f GO (Phí: %d VNT)", amountBTC, tx.Fee)
 						
 						if status == 1 {
 							color.Green("\n✅ KẾT LUẬN: Số dư ĐÃ được khấu trừ từ ví Sender và ĐÃ ghi nhận vào ví Receiver trong Sổ cái.")

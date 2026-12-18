@@ -80,12 +80,21 @@ export interface BlockHeader {
   confirmations: number;
 }
 
+export type WalletKeyType = 'ed25519' | 'mldsa65';
+
+export interface LocalWalletInfo {
+  name: string;
+  address: string;
+  key_type?: WalletKeyType;
+}
+
 export interface RestoreParams {
     mnemonic: string;
     name: string;
     password: string;
     passphrase?: string;
     index?: number;
+    wallet_type?: WalletKeyType;
 }
 
 export interface WalletDiscovery {
@@ -96,6 +105,7 @@ export interface WalletDiscovery {
 
 export interface Transaction {
   id: string;
+  txid?: string;
   sender: string;
   receiver: string;
   amount: number;
@@ -113,6 +123,7 @@ export interface Transaction {
   is_self?: boolean; // Self-send transaction
   post_balance?: number; // [V37] Số dư sau khi thực hiện (VNT)
   prev_balance?: number; // [V37.1] Số dư TRƯỚC khi thực hiện (VNT)
+  version?: number; // 1 = Ed25519, 2 = ML-DSA-65 Quantum
 }
 
 // [PHỤ LỤC D] Chi tiết Block đầy đủ
@@ -152,9 +163,12 @@ export interface BalanceInfo {
   balance: number;   // Tổng số dư
   spendable: number; // Số dư đã sẵn sàng (Maturity > 6)
   pending: number;   // Số dư đang trong hàng chờ
+  mempool_pending?: number; // Số dư đang treo chờ xử lý trong Mempool/TxBus
+  available?: number; // Số dư khả dụng thực tế (spendable - mempool_pending)
   coin_id: string;
   coin_index: number;
   nonce: number;
+  expected_nonce?: number;
 }
 
 // [V2] Callback SSE mở rộng với sự kiện Finality
@@ -483,6 +497,7 @@ const api = {
       is_self: !!tx.is_self,
       post_balance: tx.post_balance || 0,
       prev_balance: tx.prev_balance || 0,
+      version: tx.version || 1,
     }));
   },
 
@@ -509,38 +524,55 @@ const api = {
         is_self: !!tx.is_self,
         post_balance: tx.post_balance || 0,
         prev_balance: tx.prev_balance || 0,
+        version: tx.version || 1,
       };
     } catch {
       return null;
     }
   },
 
-  async sendTransaction(sender: string, receiver: string, amount: number, password: string = "", baseFee: number = 250): Promise<string> {
+  async sendTransaction(sender: string, receiver: string, amount: number | string, password: string = "", baseFee: number = 250): Promise<{ txid: string; tx_version?: number; fee_vnt?: number; creation_fee?: number; peer_count?: number }> {
+    // Truyền chuỗi thập phân chuẩn 8 chữ số để tránh ký hiệu khoa học (1e-7) làm Backend từ chối
+    const amountStr = typeof amount === 'number' ? amount.toFixed(8).replace(/\.?0+$/, '') || '0' : String(amount).trim();
     const res = await fetch('/api/v1/send_tx', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sender, receiver, amount, password, base_fee: baseFee })
+      body: JSON.stringify({ sender, receiver, amount: amountStr, password, base_fee: baseFee })
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({ status: 'Error', error_code: 'NETWORK_ERROR', message: `HTTP ${res.status}` }));
     if (data.status !== "Success") {
       let errMsg = data.message || "Lỗi giao dịch từ Node";
-      if (res.status === 401) errMsg = "[AUTH_REQUIRED] " + errMsg;
+      if (data.error_code) {
+        errMsg = `[${data.error_code}] ${errMsg}`;
+      }
+      if (res.status === 401 && !errMsg.includes('[AUTH_REQUIRED]')) errMsg = "[AUTH_REQUIRED] " + errMsg;
       throw new Error(errMsg);
     }
-    return data.txid || "PENDING";
+    return {
+      txid: data.txid || "PENDING",
+      tx_version: data.tx_version,
+      fee_vnt: data.fee_vnt,
+      creation_fee: data.creation_fee,
+      peer_count: data.peer_count,
+    };
   },
 
-  async getWallets(): Promise<any[]> {
+  async getWallets(): Promise<LocalWalletInfo[]> {
     const res = await fetch('/api/v1/wallet/list');
     const data = await res.json();
     return data || [];
   },
 
-  async createWallet(name: string = "default", password: string = "", passphrase: string = ""): Promise<{ mnemonic: string; address: string }> {
+  async createWallet(
+    name: string = "default",
+    password: string = "",
+    passphrase: string = "",
+    walletType: WalletKeyType = "ed25519"
+  ): Promise<{ mnemonic: string; address: string; key_type?: WalletKeyType; tx_version?: number }> {
     const res = await fetch('/api/v1/wallet/create', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, password, passphrase })
+      body: JSON.stringify({ name, password, passphrase, wallet_type: walletType })
     });
     if (!res.ok) {
       let errText = await res.text();
@@ -552,7 +584,14 @@ const api = {
     return await res.json();
   },
 
-  async restoreWallet(params: { mnemonic: string, name?: string, password?: string, passphrase?: string, index?: number }): Promise<{ address: string }> {
+  async restoreWallet(params: {
+    mnemonic: string;
+    name?: string;
+    password?: string;
+    passphrase?: string;
+    index?: number;
+    wallet_type?: WalletKeyType;
+  }): Promise<{ address: string; key_type?: WalletKeyType; tx_version?: number }> {
     const res = await fetch('/api/v1/wallet/restore', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -605,9 +644,12 @@ const api = {
         balance: data.balances.btc_z || 0,
         spendable: data.balances.spendable || 0,
         pending: data.balances.pending || 0,
+        mempool_pending: data.balances.mempool_pending || 0,
+        available: data.balances.available ?? data.balances.spendable ?? 0,
         coin_id: data.coin_id || 'BTC_Z',
         coin_index: data.coin_index || 0,
         nonce: data.nonce || 0,
+        expected_nonce: data.expected_nonce ?? data.nonce ?? 0,
       };
     } catch {
       return { address, balance: 0, spendable: 0, pending: 0, coin_id: 'BTC_Z', coin_index: 0, nonce: 0 };
@@ -655,7 +697,9 @@ const api = {
           nonce: tx.nonce || 0,
           confirmations: tx.confirmations || 0,
           status: tx.status || 'PENDING',
+          status_code: tx.status_code ?? 0,
           error_message: tx.error_message || '',
+          version: tx.version || 1,
         })),
       };
     } catch {
@@ -694,6 +738,7 @@ const api = {
         is_self: !!tx.is_self,
         post_balance: tx.post_balance || 0,
         prev_balance: tx.prev_balance || 0,
+        version: tx.version || 1,
       }));
       // Sắp xếp theo timestamp giảm dần (mới nhất lên đầu)
       history.sort((a: Transaction, b: Transaction) => b.timestamp - a.timestamp);
@@ -718,11 +763,15 @@ const api = {
     }
   },
 
-  async previewWallet(mnemonic: string, passphrase: string): Promise<{ address: string; valid: boolean }> {
+  async previewWallet(
+    mnemonic: string,
+    passphrase: string,
+    walletType: WalletKeyType = 'ed25519'
+  ): Promise<{ address: string; ed25519_address?: string; quantum_address?: string; key_type?: WalletKeyType; valid: boolean }> {
     const res = await fetch('/api/v1/wallet/preview', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mnemonic, passphrase })
+      body: JSON.stringify({ mnemonic, passphrase, wallet_type: walletType })
     });
     if (!res.ok) {
       return { address: '', valid: false };
@@ -730,8 +779,36 @@ const api = {
     return await res.json();
   },
 
-  async calculateFee(amount: number, baseFee: number = 0): Promise<{ fee: number; recommended: number }> {
-    const res = await fetch(`/api/v1/fees/calculate?amount=${amount}&base_fee=${baseFee}`);
+  async exportWalletPubkey(
+    address: string,
+    password: string
+  ): Promise<{ success: boolean; name?: string; address?: string; key_type?: WalletKeyType; tx_version?: number; public_key?: string; pubkey_size?: number; error?: string }> {
+    const res = await fetch('/api/v1/wallet/pubkey', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ address, password })
+    });
+    const data = await res.json().catch(() => ({ success: false, error: `HTTP ${res.status}` }));
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Không thể trích xuất khóa công khai');
+    }
+    return data;
+  },
+
+  async calculateFee(
+    amount: number,
+    baseFee: number = 0,
+    version: number = 1
+  ): Promise<{
+    fee: number;
+    recommended: number;
+    tx_version?: number;
+    fee_multiplier?: number;
+    tiers?: number[];
+    pqc_active?: boolean;
+    pqc_hardfork_height?: number;
+  }> {
+    const res = await fetch(`/api/v1/fees/calculate?amount=${amount}&base_fee=${baseFee}&version=${version}`);
     return await res.json();
   },
 
@@ -865,7 +942,130 @@ const api = {
       throw new Error(err.message || 'Lỗi không xác định');
     }
     return res.json();
+  },
+
+  // Lấy và chuyển đổi ngôn ngữ Log hệ thống (vnm | eng | dual)
+  async getLogLang(): Promise<{ success: boolean; lang: string }> {
+    const res = await fetch('/api/v1/node/log-lang');
+    const data = await res.json().catch(() => ({ success: false, lang: 'vnm' }));
+    return data;
+  },
+
+  async setLogLang(lang: 'vi' | 'en' | 'dual' | 'vnm' | 'eng'): Promise<{ success: boolean; lang: string }> {
+    const res = await fetch('/api/v1/node/log-lang', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ lang })
+    });
+    const data = await res.json().catch(() => ({ success: false, lang: 'vnm' }));
+    if (!res.ok || !data.success) {
+      throw new Error(data.message || `HTTP ${res.status}`);
+    }
+    return data;
+  },
+
+  // Lấy thông tin thư mục cài đặt và trạng thái nhập dữ liệu sổ cái thủ công
+  async getLedgerImportStatus(): Promise<{ success: boolean; status: LedgerImportStatus }> {
+    const res = await fetch('/api/v1/node/ledger-import/status');
+    const data = await res.json().catch(() => ({ success: false }));
+    if (!res.ok || !data.success) {
+      throw new Error(data.message || `HTTP ${res.status}`);
+    }
+    return data;
+  },
+
+  // Mở hộp thoại chọn tệp .zip hoặc thư mục gốc của hệ điều hành
+  async browseLedgerSource(mode: 'file' | 'folder'): Promise<{
+    success: boolean;
+    path?: string;
+    cancelled?: boolean;
+    headless_fallback?: boolean;
+    message?: string;
+  }> {
+    const res = await fetch('/api/v1/node/ledger-import/browse', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode })
+    });
+    const data = await res.json().catch(() => ({ success: false, message: 'Không thể mở hộp thoại hệ thống' }));
+    if (!res.ok) {
+      throw new Error(data.message || `HTTP ${res.status}`);
+    }
+    return data;
+  },
+
+  // Kiểm định tính hợp lệ của tệp .zip hoặc thư mục chứa dữ liệu RocksDB
+  async inspectLedgerSource(source_path: string): Promise<{
+    success: boolean;
+    inspection?: LedgerImportInspection;
+    message?: string;
+  }> {
+    const res = await fetch('/api/v1/node/ledger-import/inspect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source_path })
+    });
+    const data = await res.json().catch(() => ({ success: false, message: 'Lỗi kiểm định nguồn dữ liệu' }));
+    if (!res.ok || !data.success) {
+      throw new Error(data.message || `HTTP ${res.status}`);
+    }
+    return data;
+  },
+
+  // Khởi chạy quy trình trích xuất/chuyển dữ liệu sổ cái và nạp nóng lõi SCL tự động
+  async startLedgerImport(source_path: string, transfer_mode: 'copy' | 'move' = 'copy'): Promise<{
+    success: boolean;
+    message: string;
+    status?: LedgerImportStatus;
+  }> {
+    const res = await fetch('/api/v1/node/ledger-import/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source_path, transfer_mode })
+    });
+    const data = await res.json().catch(() => ({ success: false, message: 'Không thể bắt đầu nhập dữ liệu' }));
+    if (!res.ok || !data.success) {
+      throw new Error(data.message || `HTTP ${res.status}`);
+    }
+    return data;
   }
 };
+
+export interface LedgerImportInspection {
+  valid: boolean;
+  source_path: string;
+  source_type: 'zip' | 'directory' | string;
+  detected_prefix: string;
+  file_count: number;
+  sst_count: number;
+  total_bytes: number;
+  has_current: boolean;
+  has_manifest: boolean;
+  same_volume: boolean;
+  target_dir: string;
+  message: string;
+}
+
+export interface LedgerImportStatus {
+  state: 'idle' | 'validating' | 'extracting' | 'copying' | 'stopping_core' | 'swapping' | 'reloading' | 'completed' | 'failed';
+  running: boolean;
+  percent: number;
+  stage_label: string;
+  source_path: string;
+  transfer_mode: string;
+  target_dir: string;
+  data_root: string;
+  bytes_processed: number;
+  bytes_total: number;
+  files_processed: number;
+  files_total: number;
+  current_file: string;
+  previous_height: number;
+  new_height: number;
+  backup_path: string;
+  error_message: string;
+  started_at: number;
+  finished_at: number;
+}
 
 export default api;

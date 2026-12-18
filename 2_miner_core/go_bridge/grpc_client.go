@@ -777,11 +777,16 @@ func (c *SclClient) DeleteByHash(hash []byte) bool {
 }
 
 func (c *SclClient) PrepareTransaction(sender, receiver []byte, amount, fee, nonce uint64, privKey []byte, recentHash []byte) (*pb.Transaction, error) {
+	return c.PrepareTransactionWithVersion(sender, receiver, amount, fee, nonce, privKey, recentHash, 1)
+}
+
+func (c *SclClient) PrepareTransactionWithVersion(sender, receiver []byte, amount, fee, nonce uint64, privKey []byte, recentHash []byte, version uint64) (*pb.Transaction, error) {
 	// [STRESS-TEST-TIMEOUT-FIX] Tăng timeout gRPC lên 60 giây để xử lý bão concurrent streams khi stress test online (spam_tx.py 200 TX/s)
-	// Tại sao: Khi client gửi lô lớn 200 giao dịch chưa ký, việc gọi đồng thời 200 gRPC PrepareTransaction 
-	// qua h2 connection gây hàng đợi xếp stream và dễ bị hủy do timeout 5s cũ.
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
+	if version == 0 {
+		version = 1
+	}
 	return c.client.PrepareTransaction(ctx, &pb.PrepareTxRequest{
 		Sender:          sender,
 		Receiver:        receiver,
@@ -790,6 +795,7 @@ func (c *SclClient) PrepareTransaction(sender, receiver []byte, amount, fee, non
 		Nonce:           nonce,
 		PrivateKey:      privKey,
 		RecentBlockHash: recentHash,
+		Version:         version,
 	})
 }
 

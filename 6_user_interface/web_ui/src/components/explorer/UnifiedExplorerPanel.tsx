@@ -1,10 +1,6 @@
 /**
  * @file UnifiedExplorerPanel.tsx
- * @brief Panel Khám phá — V6.0.1 Phoenix Restoration (Fix Type-Safety)
- * @tính_năng:
- *   - Ma trận 2x2 HUD cao cấp: Hashrate, Ledger, Nodes, Next Block.
- *   - [V6.0.1] Fixed Property 'blocks' mismatch.
- *   - [V6.0.1] Fixed Property 'explorer_tab' mismatch (Use 'explorer').
+ * @brief Panel Khám phá Mạng lưới Bento 2x2 — Dữ liệu thật 100%, không hardcode
  */
 
 import { Activity, Database, Globe, Zap, Hexagon } from 'lucide-react';
@@ -20,86 +16,89 @@ interface UnifiedExplorerPanelProps {
   onTransactionClick: (tx: Transaction) => void;
 }
 
-const ExplorerStatBlock = ({ 
-  title, 
-  value, 
-  label, 
-  icon: Icon, 
-  colorClass, 
-  bgClass, 
-  shimmer = false,
-  chartData
-}: { 
-  title: string, 
-  value: string | number, 
-  label: string, 
-  icon: any, 
-  colorClass: string, 
-  bgClass: string,
-  shimmer?: boolean,
-  chartData?: number[]
+const ExplorerStatBlock = ({
+  title,
+  value,
+  label,
+  icon: Icon,
+  colorClass,
+  bgClass,
+  chartData,
+}: {
+  title: string;
+  value: string | number;
+  label: string;
+  icon: any;
+  colorClass: string;
+  bgClass: string;
+  chartData?: number[];
 }) => (
-  <div className={`p-8 bg-white/[0.03] border border-white/10 rounded-[2.5rem] relative overflow-hidden group hover:border-${colorClass}/40 transition-all duration-500 hover:shadow-[0_0_40px_rgba(255,255,255,0.05)]`}>
-    <div className={`absolute top-0 right-0 w-32 h-32 ${bgClass} opacity-5 blur-[80px] -mr-16 -mt-16 transition-transform group-hover:scale-150 duration-1000`} />
-    
-    <div className="flex flex-col h-full relative z-10">
-      <div className="flex items-center justify-between mb-6">
-        <div className={`w-12 h-12 rounded-2xl flex items-center justify-center border ${bgClass} bg-opacity-20 border-opacity-30 ${colorClass}`}>
-          <Icon size={24} className={shimmer ? 'animate-pulse' : ''} />
-        </div>
-        <span className="text-[11px] font-medium uppercase tracking-wider text-slate-400 not-italic">{title}</span>
+  <div className="p-5 bg-bg-tertiary border border-white/8 rounded-2xl flex flex-col justify-between gap-3 hover:border-white/15 transition-colors">
+    <div className="flex items-center justify-between gap-2">
+      <div
+        className={`w-10 h-10 rounded-xl flex items-center justify-center border ${bgClass} ${colorClass} shrink-0`}
+      >
+        <Icon size={19} />
       </div>
-      
-      <div className="mt-auto flex flex-col gap-2">
-        <span className="text-3xl sm:text-4xl font-semibold tracking-normal text-white drop-shadow-[0_0_15px_rgba(255,255,255,0.1)] tabular-nums font-mono not-italic">
-          {value}
-        </span>
-
-        {chartData && chartData.length > 0 && (
-          <div className="w-full h-8 my-2 overflow-hidden rounded-md bg-white/[0.02] border border-white/5 p-1">
-            <svg className="w-full h-full" viewBox="0 0 100 30" preserveAspectRatio="none">
-              <defs>
-                <linearGradient id={`grad-${title.replace(/\s+/g, '-')}`} x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor="rgba(0, 136, 255, 0.3)" />
-                  <stop offset="100%" stopColor="rgba(0, 136, 255, 0.0)" />
-                </linearGradient>
-              </defs>
-              {(() => {
-                const max = Math.max(...chartData, 1);
-                const min = Math.min(...chartData, 0);
-                const points = chartData.map((val, idx) => {
-                  const x = (idx / (chartData.length - 1)) * 100;
-                  const y = max === min ? 15 : 28 - ((val - min) / (max - min)) * 26;
-                  return { x, y };
-                });
-                const pathData = `M 0 30 ` + points.map(p => `L ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ') + ` L 100 30 Z`;
-                const lineData = points.map((p, idx) => (idx === 0 ? 'M' : 'L') + ` ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ');
-                return (
-                  <>
-                    <path d={pathData} fill={`url(#grad-${title.replace(/\s+/g, '-')})`} />
-                    <path d={lineData} fill="none" stroke="#3b82f6" strokeWidth="1.2" />
-                  </>
-                );
-              })()}
-            </svg>
-          </div>
-        )}
-
-        <div className="flex items-center gap-2">
-           <span className="text-[10px] font-medium text-slate-400 uppercase tracking-wider not-italic">{label}</span>
-           <div className={`h-[1px] flex-1 bg-gradient-to-r from-white/10 to-transparent`} />
-        </div>
-      </div>
+      <span className="text-[11px] font-bold uppercase tracking-wider text-text-secondary text-right">
+        {title}
+      </span>
     </div>
-    
-    {/* Tactical Scanline Effect */}
-    <div className="absolute inset-x-0 h-[1.5px] bg-white opacity-[0.03] top-1/2 -translate-y-1/2" />
+
+    <div className="flex flex-col gap-1.5">
+      <span className="text-xl sm:text-2xl font-mono font-bold text-white tabular-nums truncate">
+        {value}
+      </span>
+
+      {chartData && chartData.length > 1 && (
+        <div className="w-full h-9 overflow-hidden rounded-lg bg-bg-primary border border-white/8 p-1">
+          <svg className="w-full h-full" viewBox="0 0 100 30" preserveAspectRatio="none">
+            <defs>
+              <linearGradient id={`grad-${title.replace(/\s+/g, '-')}`} x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor="rgba(31, 139, 255, 0.35)" />
+                <stop offset="100%" stopColor="rgba(31, 139, 255, 0.0)" />
+              </linearGradient>
+            </defs>
+            {(() => {
+              const max = Math.max(...chartData, 1);
+              const min = Math.min(...chartData, 0);
+              const points = chartData.map((val, idx) => {
+                const x = (idx / (chartData.length - 1)) * 100;
+                const y = max === min ? 15 : 28 - ((val - min) / (max - min)) * 26;
+                return { x, y };
+              });
+              const pathData =
+                `M 0 30 ` +
+                points.map((p) => `L ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ') +
+                ` L 100 30 Z`;
+              const lineData = points
+                .map((p, idx) => (idx === 0 ? 'M' : 'L') + ` ${p.x.toFixed(1)} ${p.y.toFixed(1)}`)
+                .join(' ');
+              return (
+                <>
+                  <path d={pathData} fill={`url(#grad-${title.replace(/\s+/g, '-')})`} />
+                  <path d={lineData} fill="none" stroke="#1f8bff" strokeWidth="1.5" />
+                </>
+              );
+            })()}
+          </svg>
+        </div>
+      )}
+
+      <span className="text-[11px] font-medium text-text-muted uppercase tracking-wider truncate">
+        {label}
+      </span>
+    </div>
   </div>
 );
 
-const UnifiedExplorerPanel: React.FC<UnifiedExplorerPanelProps> = ({ status, miner, supply }) => {
+const UnifiedExplorerPanel: React.FC<UnifiedExplorerPanelProps> = ({
+  status,
+  blocks,
+  supply,
+}) => {
   const { t } = useLanguage();
-  
+
   const hashrateNum = status?.network_hashrate || 0;
   const formatH = (h: number) => {
     if (h >= 1e12) return `${(h / 1e12).toFixed(2)} TH/s`;
@@ -109,84 +108,119 @@ const UnifiedExplorerPanel: React.FC<UnifiedExplorerPanelProps> = ({ status, min
     return `${h.toFixed(0)} H/s`;
   };
 
+  // Tính thời gian khối trung bình thực tế thay vì hiển thị giờ máy tính
+  const avgBlockTime = status?.avg_block_time || 0;
+  const latestBlockTs = blocks && blocks.length > 0 ? Number(blocks[0].timestamp) || 0 : 0;
+  const elapsedSec =
+    latestBlockTs > 0 ? Math.max(0, Math.floor(Date.now() / 1000) - latestBlockTs) : null;
+  const blockTimeDisplay =
+    avgBlockTime > 0 ? `~${avgBlockTime.toFixed(1)}s` : '75.0s (TARGET)';
+  const blockTimeSub =
+    elapsedSec !== null ? `LAST BLOCK: ${elapsedSec}s AGO` : t.l1_block_production || 'TARGET 75s / BLOCK';
+
+  const currentHeight = status?.highest_height || 0;
+  const algoLabel = currentHeight >= 38500 ? 'YONA_HASH (HF #38500)' : 'BLAKE3_DERIVE_KEY';
+
   return (
-    <div className="glass-card flex flex-col gap-10 min-h-[600px] shadow-[0_0_50px_rgba(0,0,0,0.8)] relative z-20">
-      
-      {/* 🚀 1. EXPLORER HEADER */}
-      <div className="flex flex-col border-b border-white/[0.08] pb-10">
-         <div className="flex items-center gap-5 mb-4">
-            <div className="w-12 h-12 rounded-2xl bg-accent-blue/10 flex items-center justify-center text-accent-blue border border-accent-blue/20 shadow-[0_0_15px_rgba(0,136,255,0.2)]">
-               <Globe size={24} className="animate-spin-slow" />
-            </div>
-            <div className="flex flex-col">
-               {/* Fixed property: t.explorer_tab -> t.explorer */}
-               <h2 className="text-3xl font-black text-white italic tracking-tighter uppercase">{t.explorer}</h2>
-               <span className="text-[10px] font-bold text-accent-blue/50 uppercase tracking-[0.5em]">SYSTEM_NETWORK_MATRIX_V2.0</span>
-            </div>
-         </div>
+    <div className="glass-card flex flex-col gap-5">
+      {/* Header */}
+      <div className="flex items-center gap-3.5 pb-4 border-b border-white/8">
+        <div className="w-10 h-10 rounded-xl bg-accent-blue/15 border border-accent-blue/25 flex items-center justify-center text-accent-blue shrink-0">
+          <Globe size={20} />
+        </div>
+        <div className="flex flex-col">
+          <h2 className="text-base font-extrabold text-white uppercase tracking-wide">
+            {t.explorer}
+          </h2>
+          <span className="text-[11px] font-mono text-text-secondary">
+            NETWORK_TELEMETRY_MATRIX
+          </span>
+        </div>
       </div>
 
-      {/* 🏥 2. THE 2x2 HUD MATRIX (V6.0 Phoenix Edition) */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-8">
-         <ExplorerStatBlock 
-            title={t.mining_intel || "HASH_RATE"}
-            value={formatH(hashrateNum)}
-            label={t.throughput_efficiency || "THROUGHPUT_EFFICIENCY"}
-            icon={Zap}
-            colorClass="text-accent-blue"
-            bgClass="bg-accent-blue"
-            shimmer={hashrateNum > 0}
-            chartData={status?.network_hashrate_history}
-         />
-         
-         <ExplorerStatBlock 
-            title={t.storage_label || "SỔ CÁI LƯU TRỮ"}
-            value={typeof supply === 'number' ? supply.toLocaleString('en-US', { minimumFractionDigits: 3, maximumFractionDigits: 3 }) : supply}
-            label={t.go_supply_l0 || "TỔNG CUNG GO L0"}
-            icon={Database}
-            colorClass="text-amber-400"
-            bgClass="bg-amber-500"
-         />
+      {/* Bento 2x2 HUD */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+        <ExplorerStatBlock
+          title={t.mining_intel || 'NETWORK HASHRATE'}
+          value={formatH(hashrateNum)}
+          label={t.throughput_efficiency || 'ESTIMATED THROUGHPUT'}
+          icon={Zap}
+          colorClass="text-accent-blue"
+          bgClass="bg-accent-blue/12 border-accent-blue/25"
+          chartData={status?.network_hashrate_history}
+        />
 
-         
-         <ExplorerStatBlock 
-            title={t.network_intel || "NODE_CONSENSUS"}
-            value={(status?.highest_height === 0 && status?.sync.state !== 'SYNCED' && status?.sync.state !== 'STREAMING') ? 'SCANNING...' : `#${status?.highest_height || 0}/${Math.max(status?.highest_height || 0, status?.sync?.target || 0)}`}
-            label={t.verified_block_stamp || "VERIFIED_BLOCK_STAMP"}
-            icon={Hexagon}
-            colorClass="text-accent-green"
-            bgClass="bg-accent-green"
-         />
-         
-         <ExplorerStatBlock 
-            title={t.next_block_est || "NEXT_BLOCK_EST"}
-            value={new Date().toLocaleTimeString()}
-            label={t.l1_block_production || "L1_BLOCK_PRODUCTION"}
-            icon={Activity}
-            colorClass="text-purple-400"
-            bgClass="bg-purple-500"
-            shimmer
-         />
+        <ExplorerStatBlock
+          title={t.storage_label || 'TOTAL SUPPLY'}
+          value={
+            typeof supply === 'number'
+              ? supply.toLocaleString('en-US', {
+                  minimumFractionDigits: 2,
+                  maximumFractionDigits: 2,
+                })
+              : supply
+          }
+          label={t.go_supply_l0 || 'CIRCULATING GO (MAX 20M)'}
+          icon={Database}
+          colorClass="text-accent-amber"
+          bgClass="bg-accent-amber/12 border-accent-amber/25"
+        />
+
+        <ExplorerStatBlock
+          title={t.network_intel || 'BLOCK HEIGHT'}
+          value={
+            currentHeight === 0 &&
+            status?.sync?.state !== 'SYNCED' &&
+            status?.sync?.state !== 'STREAMING'
+              ? 'SCANNING...'
+              : `#${currentHeight.toLocaleString()}`
+          }
+          label={
+            status?.sync?.target && status.sync.target > currentHeight
+              ? `TARGET #${status.sync.target.toLocaleString()}`
+              : t.verified_block_stamp || 'CANONICAL TIP'
+          }
+          icon={Hexagon}
+          colorClass="text-accent-green"
+          bgClass="bg-accent-green/12 border-accent-green/25"
+        />
+
+        <ExplorerStatBlock
+          title={t.block_time_label || 'BLOCK CADENCE'}
+          value={blockTimeDisplay}
+          label={blockTimeSub}
+          icon={Activity}
+          colorClass="text-purple-400"
+          bgClass="bg-purple-500/12 border-purple-500/25"
+        />
       </div>
 
-      {/* 📊 2.5 LỊCH SỬ BIẾN ĐỘNG TỐC ĐỘ BĂM TOÀN MẠNG (20 KHỐI GẦN NHẤT) */}
+      {/* Lịch sử biến động tốc độ băm toàn mạng */}
       {status?.network_hashrate_history && status.network_hashrate_history.length > 0 && (
-        <div className="p-8 bg-white/[0.02] border border-white/5 rounded-[2rem] flex flex-col gap-4">
-          <div className="flex items-center justify-between border-b border-white/[0.08] pb-3">
-             <span className="text-[10px] font-black text-accent-blue uppercase tracking-[0.3em] italic">
-               {t.network_hashrate_history_title}
-             </span>
-             <span className="text-[9px] font-bold text-white/30 uppercase tracking-[0.2em]">{status.network_hashrate_history.length} BLOCKS LOADED</span>
+        <div className="p-4 bg-bg-tertiary border border-white/8 rounded-2xl flex flex-col gap-3">
+          <div className="flex items-center justify-between border-b border-white/8 pb-2.5">
+            <span className="text-xs font-bold text-accent-blue uppercase tracking-wider">
+              {t.network_hashrate_history_title}
+            </span>
+            <span className="text-[11px] font-mono text-text-muted">
+              {status.network_hashrate_history.length} BLOCKS
+            </span>
           </div>
-          
-          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-5 gap-3 max-h-[140px] overflow-y-auto pr-2 no-scrollbar">
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-[150px] overflow-y-auto custom-scrollbar pr-1">
             {status.network_hashrate_history.map((rate, index) => {
-              const blockHeight = (status.highest_height || 0) - (status.network_hashrate_history.length - 1 - index);
+              const blockHeight =
+                currentHeight - (status.network_hashrate_history.length - 1 - index);
               if (blockHeight < 0) return null;
               return (
-                <div key={index} className="flex flex-col p-2.5 bg-white/[0.01] border border-white/[0.05] rounded-xl hover:bg-white/[0.04] transition-all border-l-2 border-l-accent-blue/40">
-                  <span className="text-[9px] text-white/30 font-bold font-mono">BLOCK #{blockHeight}</span>
-                  <span className="text-[11px] text-white font-black italic mt-1 font-mono">
+                <div
+                  key={index}
+                  className="flex flex-col p-2.5 bg-bg-secondary border border-white/8 rounded-xl border-l-2 border-l-accent-blue/60"
+                >
+                  <span className="text-[11px] text-text-muted font-mono">
+                    #{blockHeight}
+                  </span>
+                  <span className="text-xs text-white font-mono font-bold tabular-nums mt-0.5">
                     {formatH(rate)}
                   </span>
                 </div>
@@ -196,25 +230,27 @@ const UnifiedExplorerPanel: React.FC<UnifiedExplorerPanelProps> = ({ status, min
         </div>
       )}
 
-      {/* 🏆 2.6 THỢ ĐÀO HÀNG ĐẦU (TOP MINERS) */}
+      {/* Top Miners */}
       {status?.top_miners && status.top_miners.length > 0 && (
-        <div className="p-8 bg-white/[0.02] border border-white/5 rounded-[2rem] flex flex-col gap-4">
-          <div className="flex flex-col gap-1 border-b border-white/[0.08] pb-3">
+        <div className="p-4 bg-bg-tertiary border border-white/8 rounded-2xl flex flex-col gap-3">
+          <div className="flex flex-col gap-1 border-b border-white/8 pb-2.5">
             <div className="flex items-center justify-between">
-               <span className="text-[10px] font-black text-accent-green uppercase tracking-[0.3em] italic">
-                 {t.top_miners_title}
-               </span>
-               <span className="text-[9px] font-bold text-white/30 uppercase tracking-[0.2em]">{status.top_miners.length} ACTIVE MINERS</span>
+              <span className="text-xs font-bold text-accent-green uppercase tracking-wider">
+                {t.top_miners_title}
+              </span>
+              <span className="text-[11px] font-mono text-text-muted">
+                {status.top_miners.length} ACTIVE
+              </span>
             </div>
             {t.top_miners_description && (
-              <p className="text-[9px] text-white/40 leading-relaxed normal-case font-normal mt-1">
+              <p className="text-xs text-text-secondary leading-relaxed">
                 {t.top_miners_description}
               </p>
             )}
           </div>
 
-          <div className="flex flex-col gap-2 max-h-[180px] overflow-y-auto pr-2 no-scrollbar">
-            <div className="grid grid-cols-12 gap-4 text-[9px] font-bold text-white/30 uppercase tracking-widest px-4 py-1">
+          <div className="flex flex-col gap-1.5 max-h-[190px] overflow-y-auto custom-scrollbar pr-1">
+            <div className="grid grid-cols-12 gap-2 text-[11px] font-semibold text-text-muted uppercase px-3 py-1">
               <span className="col-span-6">{t.wallet_address_label}</span>
               <span className="col-span-2 text-right">{t.blocks_mined_label}</span>
               <span className="col-span-2 text-right">{t.percentage_label}</span>
@@ -222,45 +258,56 @@ const UnifiedExplorerPanel: React.FC<UnifiedExplorerPanelProps> = ({ status, min
             </div>
 
             {status.top_miners.map((m, idx) => (
-              <div key={idx} className="grid grid-cols-12 gap-4 items-center p-3 bg-white/[0.01] border border-white/[0.03] rounded-xl hover:bg-white/[0.03] transition-all">
-                <span className="col-span-6 font-mono text-[11px] text-white/70 truncate flex items-center gap-2">
-                  <span className="w-4 h-4 rounded bg-accent-green/10 text-accent-green text-[9px] flex items-center justify-center font-bold">{idx + 1}</span>
-                  {m.address.substring(0, 10)}...{m.address.substring(m.address.length - 8)}
+              <div
+                key={idx}
+                className="grid grid-cols-12 gap-2 items-center px-3 py-2 bg-bg-secondary border border-white/6 rounded-xl"
+              >
+                <span className="col-span-6 font-mono text-xs text-white/90 truncate flex items-center gap-2">
+                  <span className="w-5 h-5 rounded-md bg-accent-green/15 text-accent-green text-[11px] flex items-center justify-center font-bold shrink-0">
+                    {idx + 1}
+                  </span>
+                  <span className="truncate">
+                    {m.address.substring(0, 8)}...{m.address.substring(m.address.length - 6)}
+                  </span>
                 </span>
-                <span className="col-span-2 text-right font-mono text-[11px] text-white font-bold">{m.blocks_mined} blocks</span>
-                <span className="col-span-2 text-right font-mono text-[11px] text-accent-green font-bold">{m.percentage.toFixed(1)}%</span>
-                <span className="col-span-2 text-right font-mono text-[11px] text-white/90">{formatH(m.hashrate_est)}</span>
+                <span className="col-span-2 text-right font-mono text-xs text-white font-semibold tabular-nums">
+                  {m.blocks_mined}
+                </span>
+                <span className="col-span-2 text-right font-mono text-xs text-accent-green font-semibold tabular-nums">
+                  {m.percentage.toFixed(1)}%
+                </span>
+                <span className="col-span-2 text-right font-mono text-xs text-text-secondary tabular-nums truncate">
+                  {formatH(m.hashrate_est)}
+                </span>
               </div>
             ))}
           </div>
         </div>
       )}
 
-      {/* ☢️ 3. LIVE DIAGNOSTIC BOX */}
-      <div className="mt-auto p-8 bg-black/50 border border-white/10 rounded-[2rem] relative overflow-hidden">
-         <div className="absolute top-0 left-0 w-full h-[2px] bg-gradient-to-r from-transparent via-accent-blue/40 to-transparent" />
-         <div className="flex flex-col gap-4">
-            <div className="flex items-center justify-between">
-               <span className="text-[11px] font-black text-white/40 uppercase tracking-[0.4em] italic">CORE_DIAGNOSTICS</span>
-               <div className="flex items-center gap-3">
-                  <span className="text-[10px] font-black text-accent-blue uppercase tracking-widest animate-pulse">LIVE_STREAM</span>
-                  <div className="w-2 h-2 rounded-full bg-accent-blue shadow-[0_0_10px_var(--accent-blue)]" />
-               </div>
-            </div>
-            
-            <div className="grid grid-cols-2 gap-6 pt-2">
-               <div className="flex flex-col gap-1">
-                  <span className="text-[9px] font-bold text-white/20 uppercase tracking-widest leading-loose">PROTOCOL_VERSION</span>
-                  <span className="text-[12px] font-black text-white mono italic">GENZ_SCL_V1.1_BLAKE3</span>
-               </div>
-               <div className="flex flex-col gap-1">
-                  <span className="text-[9px] font-bold text-white/20 uppercase tracking-widest leading-loose">MINER_PROVER</span>
-                  <span className="text-[12px] font-black text-accent-green mono italic uppercase">SP1_V2_READY</span>
-               </div>
-            </div>
-         </div>
-      </div>
+      {/* Core Diagnostics — Dữ liệu thực, không còn SP1 giả */}
+      <div className="mt-auto p-4 bg-bg-tertiary border border-white/8 rounded-2xl flex flex-col gap-3">
+        <div className="flex items-center justify-between">
+          <span className="text-xs font-bold text-text-secondary uppercase tracking-wider">
+            CORE DIAGNOSTICS
+          </span>
+          <span className="inline-flex items-center gap-1.5 text-[11px] font-mono font-bold text-accent-blue">
+            <span className="w-2 h-2 rounded-full bg-accent-blue" />
+            FINALIZED #{status?.finalized ?? 0}
+          </span>
+        </div>
 
+        <div className="grid grid-cols-2 gap-3 pt-1">
+          <div className="p-3 rounded-xl bg-bg-secondary border border-white/6 flex flex-col gap-0.5">
+            <span className="text-[11px] font-semibold text-text-muted uppercase">POW_ALGO</span>
+            <span className="text-xs font-mono font-bold text-white truncate">{algoLabel}</span>
+          </div>
+          <div className="p-3 rounded-xl bg-bg-secondary border border-white/6 flex flex-col gap-0.5">
+            <span className="text-[11px] font-semibold text-text-muted uppercase">DAA_ENGINE</span>
+            <span className="text-xs font-mono font-bold text-accent-green">LWMA-120 (75s)</span>
+          </div>
+        </div>
+      </div>
     </div>
   );
 };

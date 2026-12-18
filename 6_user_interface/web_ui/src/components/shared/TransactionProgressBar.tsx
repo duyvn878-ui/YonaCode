@@ -9,6 +9,7 @@
  */
 
 import React from 'react';
+import { useLanguage } from '../../LanguageContext';
 
 interface TransactionProgressBarProps {
   confirmations: number;
@@ -18,44 +19,66 @@ const OVERLAY_BLOCKS_NEEDED = 5; // Số khối ĐÈ LÊN cần thiết
 const TOTAL_STEPS = 6; // 1 khối chứa TX + 5 khối đè lên
 
 const TransactionProgressBar: React.FC<TransactionProgressBarProps> = ({ confirmations }) => {
+  const { lang } = useLanguage();
   // Số khối ĐÈ LÊN đã có = confirmations - 1 (trừ đi khối chứa TX)
   const overlayBlocksDone = Math.max(0, confirmations - 1);
   const isFinalized = confirmations >= TOTAL_STEPS;
 
-  // Logic màu sắc theo mô hình 6 bước
+  const finalizedText =
+    lang === 'en'
+      ? `${OVERLAY_BLOCKS_NEEDED}/${OVERLAY_BLOCKS_NEEDED} (Finalized)`
+      : lang === 'zh'
+      ? `${OVERLAY_BLOCKS_NEEDED}/${OVERLAY_BLOCKS_NEEDED} (已最终确认)`
+      : `${OVERLAY_BLOCKS_NEEDED}/${OVERLAY_BLOCKS_NEEDED} (Đã chốt)`;
+
+  const confirmingText =
+    lang === 'en'
+      ? `${overlayBlocksDone}/${OVERLAY_BLOCKS_NEEDED} Confirmations`
+      : lang === 'zh'
+      ? `${overlayBlocksDone}/${OVERLAY_BLOCKS_NEEDED} 确认区块`
+      : `${overlayBlocksDone}/${OVERLAY_BLOCKS_NEEDED} Khối đè lên`;
+
+  // Logic màu sắc phẳng (Shadowless Depth) theo mô hình 6 bước
   const getDotColor = (index: number) => {
-    // index 0: Khối chứa TX ("Đã nhận")
-    // index 1-5: 5 khối đè lên bất biến
     if (index < confirmations) {
-      if (index === 0) return 'bg-[#3b82f6] shadow-[0_0_8px_rgba(59,130,246,0.5)] border-[#3b82f6]'; // Xanh dương: Đã vào khối
-      if (index >= 1 && index <= 3) return 'bg-[#f97316] shadow-[0_0_8px_rgba(249,115,22,0.5)] border-[#f97316]'; // Cam: Đè lên 1-3
-      if (index === 4) return 'bg-[#22c55e] shadow-[0_0_8px_rgba(34,197,94,0.5)] border-[#22c55e]'; // Xanh lá: Đè lên 4
-      if (index === 5) return 'bg-[#06b6d4] shadow-[0_0_10px_rgba(6,182,212,0.6)] border-[#06b6d4]'; // Cyan: Chốt bất biến
+      if (index === 0) return 'bg-[#3b82f6] border-[#3b82f6]';
+      if (index >= 1 && index <= 3) return 'bg-[#f97316] border-[#f97316]';
+      if (index === 4) return 'bg-[#22c55e] border-[#22c55e]';
+      if (index === 5) return 'bg-[#06b6d4] border-[#06b6d4]';
     }
-    return 'bg-white/5 border-white/10 opacity-20'; // Grey/Empty
+    return 'bg-white/5 border-white/10 opacity-30';
   };
 
   return (
     <div className="flex flex-col gap-2 items-center min-w-[140px]">
-      {/* Label Khối đè lên */}
       <div className="flex items-center gap-1">
-        <span className={`text-[10px] font-black italic tracking-tighter ${isFinalized ? 'text-[#06b6d4]' : (confirmations > 0 ? 'text-accent-blue' : 'text-white/20')}`}>
-          {isFinalized ? `${OVERLAY_BLOCKS_NEEDED}/${OVERLAY_BLOCKS_NEEDED} (Đã chốt)` : `${overlayBlocksDone}/${OVERLAY_BLOCKS_NEEDED} Khối đè lên`}
+        <span className={`text-[11px] font-bold tracking-tight ${isFinalized ? 'text-[#06b6d4]' : (confirmations > 0 ? 'text-accent-blue' : 'text-white/30')}`}>
+          {isFinalized ? finalizedText : confirmingText}
         </span>
       </div>
 
-      {/* Dãy 6 chấm tròn: 1 "Đã nhận" + 5 "Đè lên" */}
       <div className="flex gap-1.5">
         {[0, 1, 2, 3, 4, 5].map((i) => (
-          <div 
+          <div
             key={i}
-            className={`w-3.5 h-3.5 rounded-full border-2 transition-all duration-500 scale-100 ${getDotColor(i)}`}
-            title={i === 0 ? 'Đã vào khối' : `Khối đè lên #${i}`}
+            className={`w-3.5 h-3.5 rounded-full border-2 transition-colors duration-300 ${getDotColor(i)}`}
+            title={
+              i === 0
+                ? lang === 'en'
+                  ? 'Included in block'
+                  : lang === 'zh'
+                  ? '已打包进区块'
+                  : 'Đã vào khối'
+                : lang === 'en'
+                ? `Confirmation #${i}`
+                : lang === 'zh'
+                ? `确认区块 #${i}`
+                : `Khối đè lên #${i}`
+            }
           />
         ))}
       </div>
-      
-      {/* Progress Line (Optional subtle connector) */}
+
       <div className="w-full h-[2px] bg-white/5 rounded-full mt-[-10px] z-[-1] max-w-[85%] mx-auto" />
     </div>
   );

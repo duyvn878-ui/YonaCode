@@ -38,7 +38,15 @@ const TransactionTracker: React.FC<TransactionTrackerProps> = ({
   maxHeight = "1200px",
   filterMode = 'all'
 }) => {
-  const { t } = useLanguage();
+  const { t, lang } = useLanguage();
+  const rejectedLabel =
+    lang === 'en' ? 'Rejected' : lang === 'zh' ? '已拒绝' : 'Bị từ chối';
+  const phaseAnalysisTitle =
+    lang === 'en'
+      ? `${t.tx_detail_title}: Confirmation Stages`
+      : lang === 'zh'
+      ? `${t.tx_detail_title}: 确认阶段说明`
+      : `${t.tx_detail_title}: Phân tích Giai đoạn Xác nhận`;
 
   const normalize = (addr: string) => {
     if (!addr) return "";
@@ -109,14 +117,15 @@ const TransactionTracker: React.FC<TransactionTrackerProps> = ({
             }
             
             // Trạng thái HUD
-            // [V39-AUTHORITATIVE] Dùng status_code (mã số) làm nguồn sự thật duy nhất
-            // status_code: 0 = Đang chờ, 1 = Thành công, 2+ = Lỗi/Bị từ chối bởi Rust Core
+            // [V39-AUTHORITATIVE] status_code == 0 (Mempool) và 99 (TxBus) đều đang chờ xử lý, KHÔNG phải bị từ chối
             const txStatusCode = Number(tx.status_code) || 0;
-            const isRejected = txStatusCode >= 2;
+            const isBusWaiting = txStatusCode === 99;
+            const isRejected = txStatusCode >= 2 && !isBusWaiting;
             const isMempool = confirms === 0 && !isRejected;
             const isFinalized = confirms >= 6 && !isRejected; 
             const overlayBlocksDone = Math.max(0, confirms - 1);
             const progressWidth = Math.min((confirms / 6) * 100, 100);
+            const isQuantumTx = Number(tx.version) === 2;
 
             return (
               <motion.div 
@@ -148,33 +157,38 @@ const TransactionTracker: React.FC<TransactionTrackerProps> = ({
 
                     <div className="vanguard-flex-v gap-0.5 min-w-0">
                       <div className="vanguard-flex-h items-center gap-2">
-                        <span className={`text-[11px] font-black uppercase tracking-tight ${isRejected ? 'text-accent-red/80' : (displayAsSent ? 'text-accent-red/80' : 'text-accent-green/80')}`}>
-                          {isRejected ? (t.status_rejected || 'Bị từ chối') : (isCoinbase ? t.mining_reward : (displayAsSent ? t.filter_out : t.filter_in))}
+                        <span className={`text-xs font-bold uppercase tracking-tight ${isRejected ? 'text-accent-red' : (displayAsSent ? 'text-accent-red' : 'text-accent-green')}`}>
+                          {isRejected ? rejectedLabel : (isCoinbase ? t.mining_reward : (displayAsSent ? t.filter_out : t.filter_in))}
                         </span>
-                        <span className="text-[10px] font-bold text-white/40 mono">
+                        {isQuantumTx && (
+                          <span className="px-1.5 py-0.5 rounded bg-accent-green/15 border border-accent-green/35 text-[9px] font-mono font-bold text-accent-green">
+                            ML-DSA-65 V2
+                          </span>
+                        )}
+                        <span className="text-[11px] font-semibold text-white/50 mono">
                           {formatTime(tx.timestamp)}
                         </span>
                       </div>
-                      <span className="text-[12px] font-bold text-white/80 truncate mono">
+                      <span className="text-xs font-semibold text-white/85 truncate mono">
                         {displayAsSent ? `TO: ${shortenAddress(tx.receiver)}` : `FROM: ${shortenAddress(tx.sender)}`}
                       </span>
                     </div>
                   </div>
 
                   <div className="vanguard-flex-v items-end gap-1 flex-shrink-0">
-                     <span className={`text-base font-black tracking-tighter whitespace-nowrap ${isRejected ? 'text-accent-red' : (displayAsSent ? 'text-accent-red' : (isCoinbase ? 'text-accent-amber' : 'text-accent-green'))}`}>
-                        {displayAsSent ? '-' : '+'}{formatBtcZ(amount)} <span className="text-[10px] opacity-60">GO</span>
+                     <span className={`text-base font-bold tracking-tight whitespace-nowrap ${isRejected ? 'text-accent-red' : (displayAsSent ? 'text-accent-red' : (isCoinbase ? 'text-accent-amber' : 'text-accent-green'))}`}>
+                        {displayAsSent ? '-' : '+'}{formatBtcZ(amount)} <span className="text-xs opacity-60">GO</span>
                      </span>
                      
-                     {/* Status Badge HUD */}
-                     <div className={`px-2 py-0.5 rounded-full flex items-center gap-1.5 border whitespace-nowrap
-                        ${isRejected ? 'bg-accent-red/20 border-accent-red/30 text-accent-red shadow-[0_0_10px_rgba(255,59,48,0.1)]' :
-                          (isFinalized ? 'bg-accent-blue/20 border-accent-blue/30 text-accent-blue shadow-[0_0_10px_rgba(0,136,255,0.1)]' : 
-                            (isMempool ? 'bg-accent-amber/20 border-accent-amber/30 text-accent-amber animate-pulse' : 
-                                         'bg-accent-green/20 border-accent-green/30 text-accent-green shadow-[0_0_10px_rgba(34,197,94,0.1)]'))}`}>
-                        {isRejected ? <Shield size={10} className="text-accent-red" /> : (isFinalized ? <CheckCircle2 size={10} /> : <Clock size={10} />)}
-                        <span className="text-[9px] font-black uppercase tracking-wider">
-                           {isRejected ? (t.status_rejected || 'Bị từ chối') : (isFinalized ? t.status_immutable : (isMempool ? t.status_mempool : `${overlayBlocksDone}/5 CONF`))}
+                     {/* Status Badge HUD (Shadowless, no infinite pulse >5s) */}
+                     <div className={`px-2.5 py-0.5 rounded-full flex items-center gap-1.5 border whitespace-nowrap
+                        ${isRejected ? 'bg-accent-red/15 border-accent-red/30 text-accent-red' :
+                          (isFinalized ? 'bg-accent-blue/15 border-accent-blue/30 text-accent-blue' : 
+                            (isMempool ? 'bg-accent-amber/15 border-accent-amber/30 text-accent-amber' : 
+                                         'bg-accent-green/15 border-accent-green/30 text-accent-green'))}`}>
+                        {isRejected ? <Shield size={11} className="text-accent-red" /> : (isFinalized ? <CheckCircle2 size={11} /> : <Clock size={11} />)}
+                        <span className="text-[10px] font-bold uppercase tracking-wider">
+                           {isRejected ? rejectedLabel : (isFinalized ? t.status_immutable : (isMempool ? t.status_mempool : `${overlayBlocksDone}/5 CONF`))}
                         </span>
                      </div>
                   </div>
@@ -200,7 +214,7 @@ const TransactionTracker: React.FC<TransactionTrackerProps> = ({
       <div className="p-8 bg-white/[0.02] border border-white/5 rounded-2xl vanguard-flex-v vanguard-gap-small mt-4">
           <div className="vanguard-flex-h vanguard-gap-small items-center mb-2 border-b border-white/10 pb-2">
             <Info size={14} className="text-accent-blue" />
-            <h4 className="text-[11px] font-black uppercase text-white tracking-[0.1em]">{t.tx_detail_title}: Phân tích Giai đoạn Năng lượng</h4>
+            <h4 className="text-xs font-bold uppercase text-white tracking-wider">{phaseAnalysisTitle}</h4>
           </div>
           
           <div className="vanguard-grid-2 vanguard-gap-medium">

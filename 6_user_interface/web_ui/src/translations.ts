@@ -435,7 +435,6 @@ export const translations = {
     cpu_miner_cmd_label: "LỆNH ĐÀO CPU (RUST CORE)",
     ledger_circulation: "SỔ CÁI LƯU TRỮ",
     throughput_efficiency: "HIỆU SUẤT KHAI THÁC",
-    go_supply_l0: "TỔNG CUNG GO L0",
     verified_block_stamp: "CHIỀU CAO XÁC THỰC",
     l1_block_production: "SẢN XUẤT KHỐI L1",
     
@@ -523,6 +522,7 @@ export const translations = {
     mining_device_hybrid: "Hybrid",
     cpu_mining_disabled: "CPU mining disabled. Performance allocated to GPU.",
     gpu_nvidia_only: "Note: GPU mining only supports NVIDIA graphics cards (CUDA).",
+    cpu_locked_tooltip: "CPU mining is currently locked",
     blocks_found: "Blocks Decoded",
     est_next_block: "Next Block ETA",
     mining_logs: "PoW Logs",
@@ -1302,7 +1302,6 @@ export const translations = {
     cpu_miner_cmd_label: "CPU 矿工命令 (RUST CORE)",
     ledger_circulation: "账本流通总量",
     throughput_efficiency: "挖矿生产效率",
-    go_supply_l0: "GO L0 总发行量",
     verified_block_stamp: "已验证区块高度",
     l1_block_production: "L1 区块产出情况",
     

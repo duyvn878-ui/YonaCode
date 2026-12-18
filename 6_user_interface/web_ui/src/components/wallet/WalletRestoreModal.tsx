@@ -1,11 +1,14 @@
 import React, { useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { X, Key, ShieldCheck, AlertCircle } from 'lucide-react';
+import { X, Key, ShieldCheck, AlertCircle, Shield } from 'lucide-react';
+import type { WalletKeyType } from '../../api';
+
+type RestoreTargetType = WalletKeyType | 'both';
 
 interface WalletRestoreModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onRestore: (mnemonic: string, password: string, passphrase: string) => Promise<void>;
+  onRestore: (mnemonic: string, password: string, passphrase: string, walletType: RestoreTargetType) => Promise<void>;
 }
 
 import api from '../../api';
@@ -14,13 +17,15 @@ const WalletRestoreModal: React.FC<WalletRestoreModalProps> = ({ isOpen, onClose
   const [mnemonic, setMnemonic] = useState('');
   const [password, setPassword] = useState('');
   const [passphrase, setPassphrase] = useState('');
+  const [walletType, setWalletType] = useState<RestoreTargetType>('ed25519');
   const [previewAddr, setPreviewAddr] = useState<string | null>(null);
+  const [previewDual, setPreviewDual] = useState<{ ed25519?: string; quantum?: string } | null>(null);
   const [isRestoring, setIsRestoring] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { t, lang } = useLanguage();
 
   const cleanMnemonic = (raw: string) => {
-    return raw.trim().replace(/\s+/g, ' ');
+    return raw.trim().toLowerCase().replace(/\s+/g, ' ');
   };
 
   const handleRestore = async () => {
@@ -37,7 +42,7 @@ const WalletRestoreModal: React.FC<WalletRestoreModalProps> = ({ isOpen, onClose
     setIsRestoring(true);
     setError(null);
     try {
-      await onRestore(cleanedMnemonic, password, passphrase);
+      await onRestore(cleanedMnemonic, password, passphrase, walletType);
       onClose();
     } catch (e: any) {
       setError(e.message || (lang === 'vi' ? 'Lỗi khôi phục ví. Vui lòng kiểm tra lại Seed Phrase.' : 'Wallet restoration failed. Please check your Seed Phrase.'));
@@ -46,28 +51,36 @@ const WalletRestoreModal: React.FC<WalletRestoreModalProps> = ({ isOpen, onClose
     }
   };
 
-  // [V2.0 UNIFIED] Preview Address Real-time
+  // [V2.0 UNIFIED] Preview Address Real-time (Hỗ trợ tách miền Ed25519 V1 & ML-DSA-65 V2)
   React.useEffect(() => {
     const fetchPreview = async () => {
       const cleanedMnemonic = cleanMnemonic(mnemonic);
       if (cleanedMnemonic.split(' ').length >= 12) {
         try {
-          const res = await api.previewWallet(cleanedMnemonic, passphrase);
+          const previewKind: WalletKeyType = walletType === 'mldsa65' ? 'mldsa65' : 'ed25519';
+          const res = await api.previewWallet(cleanedMnemonic, passphrase, previewKind);
           if (res.valid) {
             setPreviewAddr(res.address);
+            setPreviewDual({
+              ed25519: res.ed25519_address,
+              quantum: res.quantum_address,
+            });
           } else {
             setPreviewAddr(null);
+            setPreviewDual(null);
           }
         } catch {
           setPreviewAddr(null);
+          setPreviewDual(null);
         }
       } else {
         setPreviewAddr(null);
+        setPreviewDual(null);
       }
     };
-    const timer = setTimeout(fetchPreview, 500); // Debounce 500ms
+    const timer = setTimeout(fetchPreview, 350); // Debounce 350ms
     return () => clearTimeout(timer);
-  }, [mnemonic, passphrase]);
+  }, [mnemonic, passphrase, walletType]);
 
   if (!isOpen) return null;
 
@@ -110,6 +123,50 @@ const WalletRestoreModal: React.FC<WalletRestoreModalProps> = ({ isOpen, onClose
               </p>
             </div>
 
+            {/* Chọn loại ví cần khôi phục (Ed25519 V1 hoặc ML-DSA-65 V2 tách miền) */}
+            <div className="vanguard-flex-v vanguard-gap-tiny">
+              <label className="tactical-label text-[10px]">
+                {lang === 'vi' ? 'LOẠI VÍ KHÔI PHỤC' : lang === 'zh' ? '恢复钱包类型' : 'WALLET TYPE'}
+              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setWalletType('ed25519')}
+                  className={`min-h-[44px] px-3 py-2.5 rounded-xl border text-xs font-bold transition-colors cursor-pointer ${
+                    walletType === 'ed25519'
+                      ? 'bg-accent-blue/15 border-accent-blue text-white'
+                      : 'bg-black/40 border-white/10 text-text-secondary hover:text-white'
+                  }`}
+                >
+                  Standard · V1
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWalletType('mldsa65')}
+                  className={`min-h-[44px] px-3 py-2.5 rounded-xl border text-xs font-bold transition-colors cursor-pointer flex items-center justify-center gap-1.5 ${
+                    walletType === 'mldsa65'
+                      ? 'bg-accent-green/15 border-accent-green text-white'
+                      : 'bg-black/40 border-white/10 text-text-secondary hover:text-white'
+                  }`}
+                >
+                  <Shield size={13} className="text-accent-green" />
+                  <span>Quantum · V2</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWalletType('both')}
+                  className={`min-h-[44px] px-3 py-2.5 rounded-xl border text-xs font-bold transition-colors cursor-pointer flex items-center justify-center gap-1.5 ${
+                    walletType === 'both'
+                      ? 'bg-accent-amber/15 border-accent-amber text-white'
+                      : 'bg-black/40 border-white/10 text-text-secondary hover:text-white'
+                  }`}
+                >
+                  <ShieldCheck size={13} className="text-accent-amber" />
+                  <span>{lang === 'vi' ? 'Cả hai (V1+V2)' : lang === 'zh' ? '同时恢复 (V1+V2)' : 'Both (V1+V2)'}</span>
+                </button>
+              </div>
+            </div>
+
             <div className="vanguard-flex-v vanguard-gap-tiny">
               <label className="tactical-label text-[10px]">{t.seed_phrase_label}</label>
               <textarea 
@@ -148,26 +205,48 @@ const WalletRestoreModal: React.FC<WalletRestoreModalProps> = ({ isOpen, onClose
               </div>
             </div>
 
-            {/* [V2.2 ORIGINAL-SHA256] Address Preview Panel */}
+            {/* Dual-Wallet Address Preview Panel */}
             {previewAddr && (
               <motion.div 
                 initial={{ opacity: 0, y: 5 }} animate={{ opacity: 1, y: 0 }}
                 className="p-4 bg-white/5 border border-white/10 rounded-2xl vanguard-flex-v vanguard-gap-tiny"
               >
-                <div className="vanguard-flex-h justify-between items-center">
-                  <span className="text-[10px] font-black uppercase tracking-widest text-accent-blue italic">
-                    PREVIEW_ADDRESS_DETECTION:
-                  </span>
-                </div>
-                
-                <span className="text-[11px] font-black text-white break-all font-mono bg-black/30 p-2 rounded-lg border border-white/5">
-                  0x{previewAddr}
-                </span>
+                {walletType === 'both' && previewDual ? (
+                  <div className="flex flex-col gap-2">
+                    <div>
+                      <span className="text-[10px] font-black uppercase tracking-widest text-accent-blue">
+                        STANDARD · ED25519 (V1):
+                      </span>
+                      <div className="text-[11px] font-black text-white break-all font-mono bg-black/30 p-2 rounded-lg border border-white/5 mt-0.5">
+                        0x{previewDual.ed25519}
+                      </div>
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-black uppercase tracking-widest text-accent-green">
+                        QUANTUM-SAFE · ML-DSA-65 (V2):
+                      </span>
+                      <div className="text-[11px] font-black text-white break-all font-mono bg-black/30 p-2 rounded-lg border border-accent-green/20 mt-0.5">
+                        0x{previewDual.quantum}
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div className="vanguard-flex-h justify-between items-center">
+                      <span className="text-[10px] font-black uppercase tracking-widest text-accent-blue italic">
+                        PREVIEW_ADDRESS ({walletType === 'mldsa65' ? 'QUANTUM ML-DSA-65 V2' : 'STANDARD ED25519 V1'}):
+                      </span>
+                    </div>
+                    <span className="text-[11px] font-black text-white break-all font-mono bg-black/30 p-2 rounded-lg border border-white/5">
+                      0x{previewAddr}
+                    </span>
+                  </>
+                )}
                 
                 <span className="text-[9px] font-bold text-text-muted italic opacity-70">
                   {lang === 'vi' 
-                    ? "⚠️ Đây là địa chỉ duy nhất gắn liền với Seed Phrase của bạn." 
-                    : "⚠️ This is the unique address linked to your Seed Phrase."}
+                    ? "⚠️ Cùng 12 từ khóa BIP39 dẫn xuất tách miền một chiều ra cả Ví V1 và Ví Kháng Lượng Tử V2." 
+                    : "⚠️ One 12-word BIP39 seed derives domain-separated V1 Standard and V2 Quantum-Safe addresses."}
                 </span>
               </motion.div>
             )}

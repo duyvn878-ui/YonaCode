@@ -474,7 +474,8 @@ impl SclService for MySclService {
             return Err(Status::unavailable("StateManager not initialized"));
         }
         let req = request.into_inner();
-        match btc_genz_scl::prepare_transaction(
+        let tx_version = if req.version == 0 { 1 } else { req.version };
+        match btc_genz_scl::prepare_transaction_with_version(
             req.sender,
             req.receiver,
             req.amount,
@@ -482,6 +483,7 @@ impl SclService for MySclService {
             req.nonce,
             req.private_key,
             req.recent_block_hash,
+            tx_version,
         ) {
             Ok(tx) => Ok(Response::new(tx)),
             Err(e) => Err(Status::internal(format!("Prepare TX Failed: {}", e))),
@@ -980,13 +982,14 @@ impl SclService for MySclService {
         let mgr = btc_genz_scl::state_manager::get_state_manager()
             .ok_or_else(|| Status::internal("StateManager not initialized"))?;
 
+        let next_block_height = mgr.get_current_version().saturating_add(1);
         let results = tokio::task::spawn_blocking(move || {
             use rayon::prelude::*;
             use btc_genz_scl::proto::transaction::Transaction;
-            use btc_genz_scl::crypto_primitives::{calculate_signing_hash, verify_ed25519_signature};
+            use btc_genz_scl::crypto_primitives::{calculate_signing_hash, is_pqc_active, verify_transaction_signature_by_version, PQC_HARDFORK_HEIGHT};
 
-            // Pha 1: Xác thực song song (Chữ ký & định dạng cơ bản) sử dụng Rayon
-            let pre_validated: Vec<Result<(Transaction, [u8; 32], [u8; 32], [u8; 64]), (Vec<u8>, u32, String)>> = req
+            // Pha 1: Xác thực song song (Chữ ký V1 Ed25519 / V2 ML-DSA-65 & định dạng cơ bản) sử dụng Rayon
+            let pre_validated: Vec<Result<(Transaction, [u8; 32], [u8; 32]), (Vec<u8>, u32, String)>> = req
                 .raw_txs
                 .par_iter()
                 .map(|tx_bytes| {
@@ -1013,12 +1016,27 @@ impl SclService for MySclService {
                         ));
                     }
 
-                    if tx.version != 1 {
-                        return Err((
-                            tx_signing_hash.to_vec(),
-                            110,
-                            format!("Sai Version ({}): Yêu cầu Version 1", tx.version),
-                        ));
+                    match tx.version {
+                        1 => {}
+                        2 => {
+                            if !is_pqc_active(next_block_height) {
+                                return Err((
+                                    tx_signing_hash.to_vec(),
+                                    114,
+                                    format!(
+                                        "Giao dịch Kháng Lượng Tử (Version 2) chưa được kích hoạt tại khối #{} (Mốc kích hoạt: #{})",
+                                        next_block_height, PQC_HARDFORK_HEIGHT
+                                    ),
+                                ));
+                            }
+                        }
+                        _ => {
+                            return Err((
+                                tx_signing_hash.to_vec(),
+                                110,
+                                format!("Sai Version ({}): Chỉ hỗ trợ Version 1 hoặc 2", tx.version),
+                            ));
+                        }
                     }
 
                     if tx.amount == 0 {
@@ -1029,11 +1047,14 @@ impl SclService for MySclService {
                         ));
                     }
 
-                    if !btc_genz_scl::fee_logic::is_valid_fee(tx.fee) {
+                    if !btc_genz_scl::fee_logic::is_valid_fee_for_version(tx.fee, tx.version) {
                         return Err((
                             tx_signing_hash.to_vec(),
                             111,
-                            format!("Mức phí giao dịch {} VNT không thuộc 3 tầng quy định (250/500/1000)", tx.fee),
+                            format!(
+                                "Mức phí giao dịch {} VNT không hợp lệ cho Version {} (V1: 250/500/1000, V2 PQC x3: 750/1500/3000)",
+                                tx.fee, tx.version
+                            ),
                         ));
                     }
 
@@ -1067,31 +1088,16 @@ impl SclService for MySclService {
                         }
                     };
 
-                    let sig_bytes = match &tx.signature {
-                        Some(s) if s.value.len() == 64 => {
-                            let mut arr = [0u8; 64];
-                            arr.copy_from_slice(&s.value);
-                            arr
-                        }
-                        _ => {
-                            return Err((
-                                tx_signing_hash.to_vec(),
-                                103,
-                                "Chữ ký thiếu hoặc sai định dạng (yêu cầu 64 bytes)".to_string(),
-                            ));
-                        }
-                    };
-
-                    // Kiểm tra chữ ký Ed25519
-                    if !verify_ed25519_signature(&sender_bytes, &tx_signing_hash, &sig_bytes) {
+                    // Kiểm tra chữ ký theo phiên bản (V1: Ed25519 64B, V2: ML-DSA-65 3309B + đối chiếu PubKey 1952B)
+                    if let Err(err_msg) = verify_transaction_signature_by_version(&tx, &sender_bytes, &tx_signing_hash) {
                         return Err((
                             tx_signing_hash.to_vec(),
                             104,
-                            "Chữ ký không hợp lệ".to_string(),
+                            err_msg,
                         ));
                     }
 
-                    Ok((tx, tx_signing_hash, sender_bytes, sig_bytes))
+                    Ok((tx, tx_signing_hash, sender_bytes))
                 })
                 .collect();
 
@@ -1100,7 +1106,7 @@ impl SclService for MySclService {
             // Bằng cách gom tất cả các địa chỉ và truy xuất trạng thái song song qua Rayon, chúng ta có thể nạp sẵn vào RAM cache.
             let mut unique_addrs = std::collections::HashSet::<[u8; 32]>::new();
             for item in &pre_validated {
-                if let Ok((tx, _, sender_bytes, _)) = item {
+                if let Ok((tx, _, sender_bytes)) = item {
                     unique_addrs.insert(*sender_bytes);
                     if let Some(ref rec) = tx.receiver {
                         if rec.value.len() == 32 {
@@ -1150,7 +1156,7 @@ impl SclService for MySclService {
                             error_msg,
                         });
                     }
-                    Ok((tx, tx_signing_hash, sender_bytes, _sig_bytes)) => {
+                    Ok((tx, tx_signing_hash, sender_bytes)) => {
                         let tx_hash_vec = tx_signing_hash.to_vec();
 
                         // Kiểm tra Replay/Outdated Recent Block Hash

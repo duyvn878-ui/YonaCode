@@ -30,11 +30,19 @@ const (
 	MempoolEvictThreshold   = 5000              // Số lượng giao dịch cần giải phóng khi mempool chạm ngưỡng tối đa
 	CongestionThresholdHigh = 5000             // Ngưỡng tắc nghẽn cao để áp dụng mức phí VIP
 	CongestionThresholdLow  = 1000             // Ngưỡng tắc nghẽn thấp để áp dụng mức phí Priority
-
-	FeeVIP      = 1000 // Phí VIP (VNT)
-	FeePriority = 500  // Phí Ưu tiên (VNT)
-	FeeStandard = 250  // Phí Tiêu chuẩn (VNT)
 )
+
+// effectiveFeePriority chuẩn hóa độ ưu tiên hàng đợi Mempool giữa giao dịch V1 (250/500/1000)
+// và giao dịch Kháng Lượng Tử V2 (750/1500/3000 - x3).
+// Tại sao: Nếu giữ nguyên tx.Fee thô làm độ ưu tiên, giao dịch V2 mức Standard (750) sẽ tự động
+// vượt mặt giao dịch V1 mức Priority (500). Chia cho hệ số nhân 3 giúp các tầng Standard/Priority/VIP
+// của cả hai phiên bản cạnh tranh công bằng ngang hàng nhau.
+func effectiveFeePriority(fee uint64, txVersion uint64) float64 {
+	if txVersion == 2 {
+		return float64(fee) / float64(PqcFeeMultiplier)
+	}
+	return float64(fee)
+}
 
 // normalizeAddr chuẩn hóa địa chỉ ví thành chữ thường và loại bỏ tiền tố "0x" nếu có.
 // Tại sao: Đảm bảo tính nhất quán 100% giữa các khóa map trong Mempool (txBySender, pendingSpend, projectedNonce)
@@ -55,12 +63,21 @@ type mempoolPersistOp struct {
 	txRaw  []byte
 }
 
+type inFlightTxInfo struct {
+	hash   string
+	sender string
+	nonce  uint64
+	spend  uint64
+}
+
 type Mempool struct {
-	mu             sync.RWMutex
-	pendingTxs     map[string][]byte
-	txTimestamp    map[string]time.Time
-	pendingSpend   map[string]uint64
-	txBySender     map[string][]*txItem
+	mu               sync.RWMutex
+	pendingTxs       map[string][]byte
+	txTimestamp      map[string]time.Time
+	pendingSpend     map[string]uint64
+	inFlightByHash   map[string]*inFlightTxInfo
+	inFlightBySender map[string]map[string]*inFlightTxInfo
+	txBySender       map[string][]*txItem
 	txItems        map[string]*txItem // [OPTIMIZATION] Cache txItem by hash for O(1) lookups in GetPendingTxList
 	txSender       map[string]string // [V6.8] Cache Sender cho UI Tracker
 	txReceiver     map[string]string // [V6.8] Cache Receiver cho UI Tracker
@@ -94,6 +111,8 @@ func NewMempool(bridge BridgeInterface, fee uint64) *Mempool {
 		pendingTxs:        make(map[string][]byte),
 		txTimestamp:       make(map[string]time.Time),
 		pendingSpend:      make(map[string]uint64),
+		inFlightByHash:    make(map[string]*inFlightTxInfo),
+		inFlightBySender:  make(map[string]map[string]*inFlightTxInfo),
 		txBySender:        make(map[string][]*txItem),
 		txItems:           make(map[string]*txItem),
 		txSender:          make(map[string]string),
@@ -332,29 +351,44 @@ type PendingTxInfo struct {
 func (m *Mempool) GetPendingSpend(senderHex string) uint64 {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	cacheKey := normalizeAddr(senderHex) + "_0"
-	return m.pendingSpend[cacheKey]
-}
-
-// getNextNonceLocked tính toán nonce tuần tự tiếp theo không có khoảng trống
-func (m *Mempool) getNextNonceLocked(senderHex string, currentNonce uint64) uint64 {
 	norm := normalizeAddr(senderHex)
-	pNonce := currentNonce
-	if txs, ok := m.txBySender[norm]; ok && len(txs) > 0 {
-		expected := currentNonce
-		for _, tx := range txs {
-			if tx.nonce < currentNonce {
-				continue
-			}
-			if tx.nonce == expected {
-				expected++
-			} else if tx.nonce > expected {
-				break
+	total := m.pendingSpend[norm+"_0"]
+	// Cộng thêm số dư đang chờ trong hàng đợi TxBus (chưa được processBusBatch chốt vào pendingSpend)
+	// để các giao dịch liên tiếp trong vòng < 2 giây không bị kiểm tra số dư sai lệch.
+	if inFlightMap, ok := m.inFlightBySender[norm]; ok {
+		for h, info := range inFlightMap {
+			if _, committed := m.pendingTxs[h]; !committed {
+				total += info.spend
 			}
 		}
-		pNonce = expected
 	}
-	return pNonce
+	return total
+}
+
+// getNextNonceLocked tính toán nonce tuần tự tiếp theo không có khoảng trống,
+// tính cả các giao dịch đã xếp vào TxBus chưa kịp chốt vào txBySender.
+func (m *Mempool) getNextNonceLocked(senderHex string, currentNonce uint64) uint64 {
+	norm := normalizeAddr(senderHex)
+	reservedNonces := make(map[uint64]bool)
+	if txs, ok := m.txBySender[norm]; ok {
+		for _, tx := range txs {
+			if tx.nonce >= currentNonce {
+				reservedNonces[tx.nonce] = true
+			}
+		}
+	}
+	if inFlightMap, ok := m.inFlightBySender[norm]; ok {
+		for _, info := range inFlightMap {
+			if info.nonce >= currentNonce {
+				reservedNonces[info.nonce] = true
+			}
+		}
+	}
+	expected := currentNonce
+	for reservedNonces[expected] {
+		expected++
+	}
+	return expected
 }
 
 func (m *Mempool) GetNextNonce(senderHex string, currentNonce uint64) uint64 {
@@ -451,6 +485,11 @@ func (m *Mempool) GetRecommendedFee(amount uint64) uint64 {
 	}
 
 	return FeeStandard
+}
+
+// GetRecommendedFeeForVersion trả về mức phí khuyến nghị đã quy đổi theo phiên bản giao dịch (V1 hoặc V2 x3).
+func (m *Mempool) GetRecommendedFeeForVersion(amount uint64, txVersion uint64) uint64 {
+	return NormalizeFeeForVersion(m.GetRecommendedFee(amount), txVersion)
 }
 
 // [V1.0 FINAL] Lấy bản đồ Short ID để lắp ráp Compact Block (BIP152)
@@ -937,7 +976,7 @@ func (m *Mempool) ResetNanoWeights() {
 			item := &txItem{
 				hash: txHash, data: txData, fee: tx.Fee, amount: tx.Amount, creationFee: creationFee,
 				recentBlockHash: string(tx.RecentBlockHash), size: len(txData),
-				priority: float64(tx.Fee), // V1.19: Ưu tiên tuyệt đối theo Tầng phí
+				priority: effectiveFeePriority(tx.Fee, tx.Version),
 				timestamp: time.Now().UnixNano(), nonce: tx.Nonce, sender: senderHex,
 			}
 			m.txBySender[senderHex] = append(m.txBySender[senderHex], item)
@@ -1020,6 +1059,8 @@ func (m *Mempool) Purge() {
 	m.pendingTxs = make(map[string][]byte)
 	m.txTimestamp = make(map[string]time.Time)
 	m.pendingSpend = make(map[string]uint64)
+	m.inFlightByHash = make(map[string]*inFlightTxInfo)
+	m.inFlightBySender = make(map[string]map[string]*inFlightTxInfo)
 	m.txBySender = make(map[string][]*txItem)
 	m.txSender = make(map[string]string)
 	m.txReceiver = make(map[string]string)
@@ -1239,6 +1280,18 @@ func (m *Mempool) addValidatedTxLocked(txHash string, txData []byte, senderHex s
 		return true
 	}
 
+	// Kiểm tra trùng Nonce trước khi ghi nhận bất kỳ trạng thái nào để tránh rò rỉ totalBytes/pendingTxs
+	senderTxs := m.txBySender[senderHex]
+	insertIdx := len(senderTxs)
+	for i, existing := range senderTxs {
+		if tx.Nonce < existing.nonce {
+			insertIdx = i
+			break
+		} else if tx.Nonce == existing.nonce {
+			return false
+		}
+	}
+
 	m.pendingTxs[txHash] = txData
 	m.totalBytes += uint64(len(txData))
 	m.txTimestamp[txHash] = time.Now()
@@ -1256,21 +1309,10 @@ func (m *Mempool) addValidatedTxLocked(txHash string, txData []byte, senderHex s
 		creationFee:     creationFee,
 		recentBlockHash: string(tx.RecentBlockHash),
 		size:            len(txData),
-		priority:        float64(tx.Fee),
+		priority:        effectiveFeePriority(tx.Fee, tx.Version),
 		timestamp:       time.Now().UnixNano(),
 		nonce:           tx.Nonce,
 		sender:          senderHex,
-	}
-
-	senderTxs := m.txBySender[senderHex]
-	insertIdx := len(senderTxs)
-	for i, existing := range senderTxs {
-		if tx.Nonce < existing.nonce {
-			insertIdx = i
-			break
-		} else if tx.Nonce == existing.nonce {
-			return false
-		}
 	}
 
 	senderTxs = append(senderTxs, nil)
@@ -1406,8 +1448,107 @@ func (m *Mempool) GetTxsToRebroadcast() [][]byte {
 	return txsToPublish
 }
 
+func (m *Mempool) reserveInFlightLocked(txHash, senderHex string, nonce, spend uint64) {
+	if txHash == "" || senderHex == "" {
+		return
+	}
+	norm := normalizeAddr(senderHex)
+	if m.inFlightByHash == nil {
+		m.inFlightByHash = make(map[string]*inFlightTxInfo)
+	}
+	if m.inFlightBySender == nil {
+		m.inFlightBySender = make(map[string]map[string]*inFlightTxInfo)
+	}
+	if existing, exists := m.inFlightByHash[txHash]; exists {
+		if spend > existing.spend {
+			existing.spend = spend
+		}
+		return
+	}
+	info := &inFlightTxInfo{
+		hash:   txHash,
+		sender: norm,
+		nonce:  nonce,
+		spend:  spend,
+	}
+	m.inFlightByHash[txHash] = info
+	if m.inFlightBySender[norm] == nil {
+		m.inFlightBySender[norm] = make(map[string]*inFlightTxInfo)
+	}
+	m.inFlightBySender[norm][txHash] = info
+}
+
+func (m *Mempool) releaseInFlightHashesLocked(hashes []string) {
+	for _, h := range hashes {
+		info, ok := m.inFlightByHash[h]
+		if !ok {
+			continue
+		}
+		delete(m.inFlightByHash, h)
+		if senderMap, exists := m.inFlightBySender[info.sender]; exists {
+			delete(senderMap, h)
+			if len(senderMap) == 0 {
+				delete(m.inFlightBySender, info.sender)
+			}
+		}
+	}
+}
+
+func (m *Mempool) releaseInFlightHashes(hashes []string) {
+	if len(hashes) == 0 {
+		return
+	}
+	m.mu.Lock()
+	m.releaseInFlightHashesLocked(hashes)
+	m.mu.Unlock()
+}
+
+// IsInFlight kiểm tra giao dịch có đang chờ trong hàng đợi TxBus (chưa kịp chốt vào Mempool) hay không.
+func (m *Mempool) IsInFlight(txHash string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	_, exists := m.inFlightByHash[txHash]
+	return exists
+}
+
+// PushToTxBusReserved đặt chỗ Nonce & số dư tạm giữ trước khi đẩy giao dịch vào TxBus RAM Channel.
+// Tại sao: Tránh race condition khi gửi nhiều giao dịch liên tiếp trong cửa sổ chờ 2 giây của TxBus.
+func (m *Mempool) PushToTxBusReserved(txHash, senderHex string, nonce, spendAmount uint64, txData []byte, isLocal bool) bool {
+	prefix := byte(0)
+	if isLocal {
+		prefix = byte(1)
+	}
+	data := make([]byte, 1+len(txData))
+	data[0] = prefix
+	copy(data[1:], txData)
+
+	m.mu.Lock()
+	m.reserveInFlightLocked(txHash, senderHex, nonce, spendAmount)
+	m.mu.Unlock()
+
+	select {
+	case m.TxBus <- data:
+		return true
+	default:
+		m.releaseInFlightHashes([]string{txHash})
+		log.Printf("[MEMPOOL-BUS] 🚨 TxBus quá tải, từ chối giao dịch!")
+		return false
+	}
+}
+
 // PushToTxBus đẩy giao dịch thô vào TxBus RAM Channel. Trả về true nếu thành công.
 func (m *Mempool) PushToTxBus(txData []byte, isLocal bool) bool {
+	// Tự động trích xuất thông tin đặt chỗ Nonce/Spend nếu người gọi truyền raw bytes trực tiếp
+	var reservedHash string
+	var tx pb_tx.Transaction
+	if err := proto.Unmarshal(txData, &tx); err == nil && tx.Sender != nil && len(tx.Sender.Value) == 32 {
+		reservedHash = hex.EncodeToString(GetSigningHashNative(&tx))
+		senderHex := hex.EncodeToString(tx.Sender.Value)
+		m.mu.Lock()
+		m.reserveInFlightLocked(reservedHash, senderHex, tx.Nonce, tx.Amount+tx.Fee)
+		m.mu.Unlock()
+	}
+
 	// [SECURITY-VANGUARD] Thêm cờ đánh dấu nguồn gốc giao dịch (Local vs Gossip) để chống bão gRPC
 	prefix := byte(0)
 	if isLocal {
@@ -1421,6 +1562,9 @@ func (m *Mempool) PushToTxBus(txData []byte, isLocal bool) bool {
 	case m.TxBus <- data:
 		return true
 	default:
+		if reservedHash != "" {
+			m.releaseInFlightHashes([]string{reservedHash})
+		}
 		log.Printf("[MEMPOOL-BUS] 🚨 TxBus quá tải, từ chối giao dịch!")
 		return false
 	}
@@ -1494,6 +1638,10 @@ func (m *Mempool) processBusBatch(batch [][]byte) {
 
 	var items []busItem
 	seenInBatch := make(map[string]bool)
+	processedHashes := make([]string, 0, len(batch))
+	defer func() {
+		m.releaseInFlightHashes(processedHashes)
+	}()
 
 	m.mu.RLock()
 	mempoolHashes := make(map[string]bool)
@@ -1518,6 +1666,7 @@ func (m *Mempool) processBusBatch(batch [][]byte) {
 		}
 
 		txHash := hex.EncodeToString(GetSigningHashNative(tx))
+		processedHashes = append(processedHashes, txHash)
 
 		// Khử trùng lặp: bỏ qua nếu đã có trong mempool hoặc đã thấy trong lô này
 		if mempoolHashes[txHash] || seenInBatch[txHash] {
@@ -1772,6 +1921,8 @@ func (m *Mempool) processBusBatch(batch [][]byte) {
 	if m.totalBytes > MempoolMaxBytes {
 		m.PerformCapacityEviction()
 	}
+	// Giải phóng đặt chỗ TxBus đồng thời dưới Write Lock sau khi addValidatedTxLocked hoàn tất
+	m.releaseInFlightHashesLocked(processedHashes)
 	m.mu.Unlock()
 
 	// [FIX BÃO LOG & RACE CONDITION] Khử trùng lặp việc reset Projected Nonce - chỉ gọi 1 lần/sender

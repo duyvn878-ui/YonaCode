@@ -46,8 +46,7 @@ func TestSigningHashConsensusAlignment(t *testing.T) {
 	goHashBytes := GetSigningHashNative(tx)
 	goHashHex := hex.EncodeToString(goHashBytes)
 
-	// 3. Đối chiếu với mã băm chuẩn do Rust Core tính toán (Test Vector lấy trực tiếp từ Rust crypto_primitives_test)
-	// Giá trị mong muốn: b96be78631af676af4fde81cd0aa70c31b75617997545f50b3bdcf1559d7446a
+	// 3. Đối chiếu với mã băm chuẩn do Rust Core tính toán (Test Vector lấy trực tiếp từ Rust crypto_primitives::tests::test_vector_signing_hash)
 	expectedRustHash := "c46a079def867e938ead12e558334605437e7e86b46bbbafad04fcaba2c9b9d6"
 
 	if goHashHex != expectedRustHash {

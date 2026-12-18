@@ -1,85 +1,86 @@
+/**
+ * @file MonitorView.tsx
+ * @brief Bảng Giám sát Đồng thuận, P2P, Node Tĩnh & Bàn tay vô hình (Danger Zone)
+ * @details
+ *   - Hiển thị State Root thật từ khối mới nhất (loại bỏ toàn bộ chuỗi giả/hardcoded).
+ *   - Thay thế toàn bộ window.alert() bằng onNotify Toast / thông báo nội tuyến.
+ *   - Tuân thủ Shadowless Depth, cỡ chữ >= 11px, Approval Gate 01900 nghiêm ngặt.
+ */
+
 import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { 
-  Shield, 
-  Activity, 
-  Globe, 
-  Database, 
-  Cpu, 
-  Zap, 
-  Share2, 
-  BarChart3, 
+import {
+  Shield,
+  Activity,
+  Globe,
+  Database,
+  Cpu,
+  Zap,
+  Share2,
+  BarChart3,
   Terminal,
   Lock,
   Layers,
   AlertTriangle,
   RotateCcw,
-  CheckCircle2
+  CheckCircle2,
+  X,
 } from 'lucide-react';
 import { useLanguage } from '../../LanguageContext';
-import api, { type NodeStatus } from '../../api';
+import api, { type NodeStatus, type BlockHeader, type StaticPeer } from '../../api';
 import { formatDifficulty } from '../../utils';
 
 interface MonitorViewProps {
   status: NodeStatus | null;
+  latestBlock?: BlockHeader | null;
+  onNotify?: (msg: string, type?: 'info' | 'success' | 'error' | 'finality') => void;
 }
 
-const MonitorStatCard = ({ 
-  icon: Icon, 
-  label, 
-  value, 
-  subValue, 
-  colorClass, 
+const MonitorStatCard = ({
+  icon: Icon,
+  label,
+  value,
+  subValue,
+  colorClass,
   bgClass,
-  trend
-}: { 
-  icon: any, 
-  label: string, 
-  value: string | number, 
-  subValue?: string, 
-  colorClass: string, 
-  bgClass: string,
-  trend?: string
+}: {
+  icon: any;
+  label: string;
+  value: string | number;
+  subValue?: string;
+  colorClass: string;
+  bgClass: string;
 }) => (
-  <div className="vanguard-glass p-6 relative overflow-hidden group hover:border-white/20 transition-all duration-500">
-    <div className={`absolute -right-8 -bottom-8 w-32 h-32 ${bgClass} opacity-5 rounded-full blur-3xl group-hover:opacity-10 transition-all duration-1000`} />
-    
-    <div className="flex flex-col gap-4 relative z-10">
-      <div className="flex items-center justify-between">
-        <div className={`w-10 h-10 rounded-xl flex items-center justify-center border ${bgClass}/20 bg-opacity-10 ${colorClass}`}>
-          <Icon size={20} />
-        </div>
-        {trend && (
-          <span className="text-[9px] font-black uppercase text-accent-green bg-accent-green/10 px-2 py-0.5 rounded-full tracking-widest">
-            {trend}
-          </span>
-        )}
+  <div className="vanguard-glass p-5 flex flex-col gap-3">
+    <div className="flex items-center justify-between">
+      <div className={`w-10 h-10 rounded-xl flex items-center justify-center border ${bgClass} ${colorClass}`}>
+        <Icon size={19} />
       </div>
-      
-      <div className="flex flex-col">
-        <span className="text-[10px] font-black text-white/30 uppercase tracking-[0.3em] mb-1">{label}</span>
-        <div className="flex items-baseline gap-2">
-          <span className="text-3xl font-black italic tracking-tighter text-white tabular-nums">
-            {value}
-          </span>
-          {subValue && (
-            <span className={`text-[11px] font-bold uppercase tracking-widest ${colorClass}`}>
-              {subValue}
-            </span>
-          )}
-        </div>
-      </div>
+      {subValue && (
+        <span className={`text-[11px] font-mono font-bold uppercase ${colorClass}`}>
+          {subValue}
+        </span>
+      )}
+    </div>
+
+    <div className="flex flex-col">
+      <span className="text-[11px] font-bold text-text-secondary uppercase tracking-wider">
+        {label}
+      </span>
+      <span className="text-2xl font-mono font-extrabold text-white tabular-nums mt-0.5 truncate">
+        {value}
+      </span>
     </div>
   </div>
 );
 
-const MonitorView: React.FC<MonitorViewProps> = ({ status }) => {
-  const { t } = useLanguage();
+const MonitorView: React.FC<MonitorViewProps> = ({ status, latestBlock = null, onNotify }) => {
+  const { t, lang } = useLanguage();
   const [showPurgeModal, setShowPurgeModal] = useState(false);
   const [purgeCode, setPurgeCode] = useState('');
   const [isPurging, setIsPurging] = useState(false);
 
-  // [SOCIAL-CONSENSUS] Bàn tay vô hình - State
+  // Bàn tay vô hình (Social Consensus Override)
   const [resetMode, setResetMode] = useState<'blocks' | 'height' | 'hash'>('blocks');
   const [blocksToRemove, setBlocksToRemove] = useState('');
   const [targetHeightVal, setTargetHeightVal] = useState('');
@@ -90,14 +91,18 @@ const MonitorView: React.FC<MonitorViewProps> = ({ status }) => {
   const [isResetting, setIsResetting] = useState(false);
   const [resetResult, setResetResult] = useState<{ success: boolean; message: string } | null>(null);
 
-  // States quản lý Node Tĩnh & Chế độ cách ly
-  const [staticPeers, setStaticPeers] = useState<api.StaticPeer[]>([]);
+  // Node Tĩnh & Chế độ cách ly
+  const [staticPeers, setStaticPeers] = useState<StaticPeer[]>([]);
   const [isolationMode, setIsolationMode] = useState<number>(1);
   const [newPeerName, setNewPeerName] = useState('');
   const [newPeerAddress, setNewPeerAddress] = useState('');
   const [newPeerPriority, setNewPeerPriority] = useState<number>(1);
   const [isSavingConfig, setIsSavingConfig] = useState(false);
   const [configMessage, setConfigMessage] = useState('');
+
+  const notify = (msg: string, type: 'info' | 'success' | 'error' | 'finality' = 'info') => {
+    if (onNotify) onNotify(msg, type);
+  };
 
   useEffect(() => {
     const fetchStaticPeers = async () => {
@@ -108,7 +113,7 @@ const MonitorView: React.FC<MonitorViewProps> = ({ status }) => {
           setIsolationMode(data.isolation_mode || 1);
         }
       } catch (err) {
-        console.error("Lỗi lấy thông tin static peers:", err);
+        console.error('Lỗi lấy thông tin static peers:', err);
       }
     };
     fetchStaticPeers();
@@ -119,47 +124,58 @@ const MonitorView: React.FC<MonitorViewProps> = ({ status }) => {
     if (parts.length > 1) {
       return parts[parts.length - 1].trim();
     }
-    return "";
+    return '';
   };
 
   const handleAddStaticPeer = () => {
-    if (!newPeerName || !newPeerAddress) {
-      alert(t.lang === 'vi' ? 'Vui lòng nhập tên và địa chỉ node!' : 'Please enter node name and address!');
+    if (!newPeerName.trim() || !newPeerAddress.trim()) {
+      notify(
+        lang === 'vi' ? 'Vui lòng nhập tên và địa chỉ node tĩnh!' : 'Please enter node name and address!',
+        'error'
+      );
       return;
     }
     const pid = extractPeerIdFromMultiaddr(newPeerAddress);
     if (!pid) {
-      alert(t.lang === 'vi' ? 'Địa chỉ node tĩnh phải chứa định dạng /p2p/PeerID' : 'Static peer address must contain /p2p/PeerID format');
+      notify(
+        lang === 'vi'
+          ? 'Địa chỉ node tĩnh phải chứa định dạng /p2p/PeerID'
+          : 'Static peer address must contain /p2p/PeerID format',
+        'error'
+      );
       return;
     }
-    const newPeer: api.StaticPeer = {
+    const newPeer: StaticPeer = {
       id: pid,
-      address: newPeerAddress,
+      address: newPeerAddress.trim(),
       priority: newPeerPriority,
-      name: newPeerName
+      name: newPeerName.trim(),
     };
-    setStaticPeers([...staticPeers, newPeer]);
+    setStaticPeers((prev) => [...prev, newPeer]);
     setNewPeerName('');
     setNewPeerAddress('');
     setNewPeerPriority(1);
+    notify(lang === 'vi' ? 'Đã thêm node vào danh sách (nhớ bấm Lưu cấu hình).' : 'Peer added to list (remember to Save).', 'info');
   };
 
   const handleRemoveStaticPeer = (idx: number) => {
-    const list = [...staticPeers];
-    list.splice(idx, 1);
-    setStaticPeers(list);
+    setStaticPeers((prev) => prev.filter((_, i) => i !== idx));
   };
 
   const handleSaveConfig = async () => {
     setIsSavingConfig(true);
-    setConfigMessage("");
+    setConfigMessage('');
     try {
       await api.updateStaticPeers(staticPeers);
       await api.setIsolationMode(isolationMode);
-      setConfigMessage(t.static_peers_update_success || "Đã lưu cấu hình thành công!");
-      setTimeout(() => setConfigMessage(""), 4000);
+      const okMsg = t.static_peers_update_success || 'Đã lưu cấu hình thành công!';
+      setConfigMessage(okMsg);
+      notify(okMsg, 'success');
+      setTimeout(() => setConfigMessage(''), 4000);
     } catch (err: any) {
-      setConfigMessage((t.lang === 'vi' ? "Lỗi lưu cấu hình: " : "Error saving config: ") + err.message);
+      const errMsg = (lang === 'vi' ? 'Lỗi lưu cấu hình: ' : 'Error saving config: ') + err.message;
+      setConfigMessage(errMsg);
+      notify(errMsg, 'error');
     } finally {
       setIsSavingConfig(false);
     }
@@ -173,25 +189,25 @@ const MonitorView: React.FC<MonitorViewProps> = ({ status }) => {
     let targetHash = '';
 
     if (resetMode === 'blocks') {
-      numBlocks = parseInt(blocksToRemove);
+      numBlocks = parseInt(blocksToRemove, 10);
       if (!numBlocks || numBlocks <= 0) return;
     } else if (resetMode === 'height') {
-      targetH = parseInt(targetHeightVal);
+      targetH = parseInt(targetHeightVal, 10);
       if (!targetH || targetH <= 0 || targetH >= status.highest_height) {
-        alert('Chiều cao đích không hợp lệ!');
+        notify('Chiều cao đích không hợp lệ!', 'error');
         return;
       }
       numBlocks = status.highest_height - targetH;
     } else {
       targetHash = targetHashVal.trim();
       if (!targetHash || targetHash.length < 64) {
-        alert('Mã băm Target Hash không hợp lệ!');
+        notify('Mã băm Target Hash không hợp lệ (cần ít nhất 64 ký tự hex)!', 'error');
         return;
       }
     }
 
     if (resetCode !== '01900') {
-      alert(t.purge_error_code ? t.purge_error_code.replace('{0}', '01900') : 'Mã xác nhận sai!');
+      notify(t.purge_error_code ? t.purge_error_code.replace('{0}', '01900') : 'Mã xác nhận sai!', 'error');
       return;
     }
     if (!resetConfirmed) return;
@@ -201,6 +217,7 @@ const MonitorView: React.FC<MonitorViewProps> = ({ status }) => {
     try {
       const result = await api.emergencyReset(numBlocks, '01900', targetH, targetHash);
       setResetResult({ success: true, message: result.message });
+      notify(result.message || 'Đã thực thi đảo ngược chuỗi thành công.', 'success');
       setShowResetModal(false);
       setResetCode('');
       setResetConfirmed(false);
@@ -209,6 +226,7 @@ const MonitorView: React.FC<MonitorViewProps> = ({ status }) => {
       setTargetHashVal('');
     } catch (e: any) {
       setResetResult({ success: false, message: e.message });
+      notify(e.message, 'error');
     } finally {
       setIsResetting(false);
     }
@@ -216,796 +234,849 @@ const MonitorView: React.FC<MonitorViewProps> = ({ status }) => {
 
   const handlePurge = async () => {
     if (purgeCode !== '01900') {
-      alert(t.purge_error_code ? t.purge_error_code.replace('{0}', '01900') : 'Mã xác nhận sai! Vui lòng nhập đúng 01900.');
+      notify(
+        t.purge_error_code ? t.purge_error_code.replace('{0}', '01900') : 'Mã xác nhận sai! Vui lòng nhập đúng 01900.',
+        'error'
+      );
       return;
     }
 
     setIsPurging(true);
     try {
       const response = await api.purgeData('01900');
-      alert(t.purge_success ? t.purge_success : response.message);
+      notify(t.purge_success || response.message, 'success');
       setShowPurgeModal(false);
+      setPurgeCode('');
       setTimeout(() => {
         window.location.reload();
       }, 2500);
     } catch (e: any) {
-      alert(`${t.lang === 'vi' ? 'Lỗi xóa dữ liệu' : 'Purge error'}: ${e.message}`);
+      notify(`${lang === 'vi' ? 'Lỗi xóa dữ liệu' : 'Purge error'}: ${e.message}`, 'error');
       setIsPurging(false);
     }
   };
 
-  if (!status) return (
-    <div className="flex-1 flex items-center justify-center vanguard-glass m-10">
-      <div className="flex flex-col items-center gap-4 text-white/20">
-        <Activity size={48} className="animate-pulse" />
-        <span className="text-xs font-black uppercase tracking-[0.5em]">ĐANG TẢI DỮ LIỆU TỪ MA TRẬN...</span>
+  if (!status) {
+    return (
+      <div className="vanguard-glass py-16 items-center justify-center text-center gap-3">
+        <Activity size={36} className="text-accent-blue animate-spin" />
+        <span className="text-xs font-bold uppercase tracking-widest text-text-secondary">
+          Đang tải dữ liệu giám sát từ Node Core...
+        </span>
       </div>
-    </div>
-  );
+    );
+  }
 
   const formatBytes = (bytes: number) => {
     if (bytes === 0) return '0 B';
     const k = 1024;
     const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
     const i = Math.floor(Math.log(bytes) / Math.log(k));
-    return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+    return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;
   };
 
-  const syncPercent = status.sync.target > 0 ? (status.sync.current / status.sync.target) * 100 : 0;
+  const syncPercent =
+    status.sync.target > 0 ? Math.min(100, (status.sync.current / status.sync.target) * 100) : 100;
+  const protocolVersion =
+    status.highest_height >= 38500 ? 'SCL_V2.0_YONA_HASH' : 'SCL_V1.0_BLAKE3';
+  const realStateRoot =
+    latestBlock?.state_root && latestBlock.state_root.length > 0
+      ? latestBlock.state_root
+      : status.highest_height > 0
+      ? 'Đang chờ đồng bộ Header mới nhất...'
+      : '0000000000000000000000000000000000000000000000000000000000000000';
+
+  const isResetInputInvalid =
+    resetMode === 'blocks'
+      ? !blocksToRemove || parseInt(blocksToRemove, 10) <= 0
+      : resetMode === 'height'
+      ? !targetHeightVal ||
+        isNaN(parseInt(targetHeightVal, 10)) ||
+        parseInt(targetHeightVal, 10) <= 0 ||
+        parseInt(targetHeightVal, 10) >= status.highest_height
+      : !targetHashVal || targetHashVal.trim().length < 64;
+
+  const sortedStaticPeers = [...staticPeers].sort((a, b) => a.priority - b.priority);
 
   return (
-    <div className="vanguard-flex-v vanguard-gap-medium h-full animate-in fade-in slide-in-from-bottom-4 duration-700">
-      
-      {/* 🛡️ TOP HEADER HUD */}
-      <div className="flex items-center justify-between mb-2">
-        <div className="flex items-center gap-4">
-          <div className="w-12 h-12 rounded-2xl bg-accent-blue/10 flex items-center justify-center text-accent-blue border border-accent-blue/20 shadow-[0_0_20px_rgba(0,136,255,0.2)]">
-            <Shield size={24} />
+    <div className="flex flex-col gap-5 w-full pb-10">
+      {/* TOP HEADER */}
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-3.5">
+          <div className="w-11 h-11 rounded-xl bg-accent-blue/15 border border-accent-blue/25 flex items-center justify-center text-accent-blue">
+            <Shield size={22} />
           </div>
           <div className="flex flex-col">
-            <h2 className="text-3xl font-black text-white italic tracking-tighter uppercase">{t.sidebar_monitor}</h2>
-            <div className="flex items-center gap-2">
-               <div className="w-1.5 h-1.5 rounded-full bg-accent-green animate-pulse" />
-               <span className="text-[9px] font-black text-accent-blue uppercase tracking-[0.4em]">GENZ_NODE_TELEMETRY_V2.0</span>
-            </div>
+            <h2 className="text-xl font-extrabold text-white uppercase tracking-tight">
+              {t.sidebar_monitor}
+            </h2>
+            <span className="text-xs font-mono text-text-secondary">
+              NODE_TELEMETRY • {protocolVersion}
+            </span>
           </div>
         </div>
-        
-        <div className="flex items-center gap-6">
-           <div className="flex flex-col items-end">
-              <span className="text-[10px] font-black text-white/30 uppercase tracking-widest">NETWORK_CONSENSUS</span>
-              <span className="text-[14px] font-black text-accent-amber italic uppercase tracking-tighter">NO_DAY_SKY_READY</span>
-           </div>
-           <div className="w-[1px] h-10 bg-white/10" />
-           <div className="flex flex-col items-end">
-              <span className="text-[10px] font-black text-white/30 uppercase tracking-widest">PROTOCOL_VERSION</span>
-              <span className="text-[14px] font-black text-white italic uppercase tracking-tighter">SCL_V1.1_BLAKE3</span>
-           </div>
+
+        <div className="flex items-center gap-3">
+          <div className="px-3.5 py-2 rounded-xl bg-bg-secondary border border-white/8 flex flex-col">
+            <span className="text-[11px] font-semibold text-text-muted uppercase">CONSENSUS</span>
+            <span className="text-xs font-mono font-bold text-accent-amber">
+              {status.consensus || 'VNT_POW_FINALITY'}
+            </span>
+          </div>
+          <div className="px-3.5 py-2 rounded-xl bg-bg-secondary border border-white/8 flex flex-col">
+            <span className="text-[11px] font-semibold text-text-muted uppercase">PROTOCOL</span>
+            <span className="text-xs font-mono font-bold text-white">{protocolVersion}</span>
+          </div>
         </div>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
-        <MonitorStatCard 
+      {/* 4 STAT CARDS (Dữ liệu thật 100%) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <MonitorStatCard
           icon={Activity}
-          label="ĐỘ KHÓ MẠNG LƯỚI"
-          value={status.difficulty ? formatDifficulty(status.difficulty) : "0"}
-          subValue="DAA_LWMA"
+          label="Độ khó mạng lưới"
+          value={status.difficulty ? formatDifficulty(status.difficulty) : '0'}
+          subValue="LWMA-120"
           colorClass="text-accent-amber"
-          bgClass="bg-accent-amber"
-          trend="+2.4%"
+          bgClass="bg-accent-amber/12 border-accent-amber/25"
         />
-        <MonitorStatCard 
+        <MonitorStatCard
           icon={Layers}
-          label="PHIÊN BẢN SỔ CÁI"
-          value={`#${status.highest_height}`}
+          label="Phiên bản sổ cái"
+          value={`#${status.highest_height.toLocaleString()}`}
           subValue="CANONICAL"
           colorClass="text-accent-blue"
-          bgClass="bg-accent-blue"
+          bgClass="bg-accent-blue/12 border-accent-blue/25"
         />
-        <MonitorStatCard 
+        <MonitorStatCard
           icon={Globe}
-          label="HẠM ĐỘI ĐỒNG ĐẲNG"
+          label="Kết nối P2P"
           value={status.peers.count}
-          subValue="NODES"
+          subValue="PEERS"
           colorClass="text-accent-green"
-          bgClass="bg-accent-green"
-          trend="STABLE"
+          bgClass="bg-accent-green/12 border-accent-green/25"
         />
-        <MonitorStatCard 
+        <MonitorStatCard
           icon={Zap}
-          label="XUNG NHỊP KHỐI"
-          value={status.avg_block_time}
-          subValue="SECONDS"
+          label="Thời gian khối TB"
+          value={`${(status.avg_block_time || 0).toFixed(1)}s`}
+          subValue="TARGET 75s"
           colorClass="text-purple-400"
-          bgClass="bg-purple-500"
+          bgClass="bg-purple-500/12 border-purple-500/25"
         />
       </div>
 
-      <div className="grid grid-cols-12 gap-6 flex-1">
-        
-        {/* 🛰️ SYNC & LEDGER INTEGRITY PANEL */}
-        <div className="col-span-8 vanguard-glass p-8 flex flex-col justify-between overflow-hidden relative">
-           <div className="absolute top-0 right-0 w-64 h-64 bg-accent-blue/5 rounded-full blur-[100px] pointer-events-none" />
-           
-           <div className="flex items-center justify-between mb-10 relative z-10">
-              <div className="flex items-center gap-4">
-                 <div className="w-10 h-10 rounded-xl bg-accent-blue/10 flex items-center justify-center text-accent-blue border border-accent-blue/20">
-                    <Database size={20} />
-                 </div>
-                 <div className="flex flex-col">
-                    <span className="text-[14px] font-black uppercase tracking-[0.3em] text-white italic">MA TRẬN ĐỒNG BỘ</span>
-                    <span className="text-[9px] text-accent-blue font-bold tracking-widest uppercase opacity-60">LEDGER_INTEGRITY_CHECK</span>
-                 </div>
-              </div>
-              <div className="flex items-center gap-3">
-                 <button 
-                    onClick={() => setShowPurgeModal(true)}
-                    className="px-4 py-2 bg-accent-red/10 border border-accent-red/20 rounded-full flex items-center gap-2 hover:bg-accent-red/20 hover:border-accent-red/30 transition-all text-[9px] font-black uppercase tracking-widest text-accent-red cursor-pointer"
-                 >
-                    <Database size={10} className="animate-spin" style={{ animationDuration: '3s' }} />
-                    {t.purge_data_btn ? t.purge_data_btn.toUpperCase() : 'RE-SYNC'}
-                 </button>
-                 <div className="px-4 py-2 bg-black/40 rounded-full border border-white/5 flex items-center gap-3">
-                    <span className="text-[10px] font-black text-white/50 uppercase tracking-widest italic">{status.sync.state}</span>
-                    <div className={`w-2 h-2 rounded-full ${status.sync.state === 'SYNCED' || status.sync.state === 'STREAMING' ? 'bg-accent-green animate-pulse' : 'bg-accent-blue animate-ping'}`} />
-                 </div>
-              </div>
-           </div>
-
-           <div className="flex flex-col gap-8 flex-1 justify-center px-10 relative z-10">
-              <div className="flex flex-col gap-4">
-                 <div className="flex justify-between items-end mb-2">
-                    <div className="flex flex-col">
-                       <span className="text-[40px] font-black italic tracking-tighter text-white leading-none">
-                          {syncPercent.toFixed(2)}%
-                       </span>
-                       <span className="text-[10px] font-black text-accent-blue uppercase tracking-[0.5em] mt-1">PERCENT_COMPLETE</span>
-                    </div>
-                    <div className="flex flex-col items-end">
-                       <span className="text-[14px] font-black text-white italic">{status.sync.current} / {status.sync.target}</span>
-                       <span className="text-[9px] font-bold text-white/30 uppercase tracking-widest">BLOCK_HEIGHT_PROGRESS</span>
-                    </div>
-                 </div>
-                 <div className="h-4 w-full bg-white/5 rounded-full border border-white/5 overflow-hidden relative">
-                    <motion.div 
-                      initial={{ width: 0 }}
-                      animate={{ width: `${syncPercent}%` }}
-                      className="h-full bg-gradient-to-r from-accent-blue via-accent-blue/80 to-accent-blue/40 shadow-[0_0_20px_var(--accent-blue)]"
-                    />
-                    <div className="absolute inset-0 bg-[linear-gradient(90deg,transparent_0%,rgba(255,255,255,0.05)_50%,transparent_100%)] animate-[shimmer_2s_infinite]" />
-                 </div>
-              </div>
-
-              <div className="grid grid-cols-3 gap-6">
-                 <div className="p-4 bg-white/[0.02] border border-white/5 rounded-2xl flex flex-col gap-1">
-                    <span className="text-[9px] font-black text-white/20 uppercase tracking-widest">FINALIZED_HEIGHT</span>
-                    <span className="text-[16px] font-black text-white italic tracking-tighter">#{status.finalized}</span>
-                 </div>
-                 <div className="p-4 bg-white/[0.02] border border-white/5 rounded-2xl flex flex-col gap-1">
-                    <span className="text-[9px] font-black text-white/20 uppercase tracking-widest">MEMPOOL_DEPTH</span>
-                    <span className="text-[16px] font-black text-accent-amber italic tracking-tighter">{status.pending_tx_count} TXs</span>
-                 </div>
-                 <div className="p-4 bg-white/[0.02] border border-white/5 rounded-2xl flex flex-col gap-1">
-                    <span className="text-[9px] font-black text-white/20 uppercase tracking-widest">BLOCK_REWARD</span>
-                    <span className="text-[16px] font-black text-accent-green italic tracking-tighter">{(status.block_reward || 0).toLocaleString(undefined, {minimumFractionDigits: 4, maximumFractionDigits: 8})} GO</span>
-                 </div>
-              </div>
-           </div>
-
-           <div className="mt-10 p-4 bg-accent-blue/5 border border-accent-blue/10 rounded-2xl flex items-center gap-4 relative z-10">
-              <Lock size={18} className="text-accent-blue/60" />
-              <div className="flex flex-col">
-                 <span className="text-[9px] font-black text-accent-blue uppercase tracking-[0.3em]">STATE_ROOT_HASH</span>
-                 <span className="text-[11px] font-mono font-bold text-white/60 break-all">
-                    {status.highest_height > 0 ? "0x3fb8c82f9d...74a2e09" : "0000000000000000000000000000000000000000"}
-                 </span>
-              </div>
-           </div>
-        </div>
-
-        {/* 📡 P2P TRAFFIC & RESOURCE PANEL */}
-        <div className="col-span-4 vanguard-glass p-8 flex flex-col gap-8 relative overflow-hidden">
-           <div className="absolute bottom-0 left-0 w-full h-1/2 bg-gradient-to-t from-accent-blue/5 to-transparent pointer-events-none" />
-           
-           <div className="flex items-center gap-4">
-              <div className="w-10 h-10 rounded-xl bg-accent-green/10 flex items-center justify-center text-accent-green border border-accent-green/20">
-                 <Share2 size={20} />
+      {/* SYNC MATRIX + P2P BANDWIDTH */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
+        {/* Sync & Ledger Integrity */}
+        <div className="xl:col-span-8 vanguard-glass justify-between gap-6">
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-white/8">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-accent-blue/15 border border-accent-blue/25 flex items-center justify-center text-accent-blue">
+                <Database size={19} />
               </div>
               <div className="flex flex-col">
-                 <span className="text-[14px] font-black uppercase tracking-[0.3em] text-white italic leading-none">BĂNG THÔNG P2P</span>
-                 <span className="text-[8px] text-accent-green font-bold tracking-widest uppercase opacity-60">NETWORK_THROUGHPUT</span>
+                <span className="text-sm font-extrabold uppercase tracking-wide text-white">
+                  Ma trận đồng bộ sổ cái
+                </span>
+                <span className="text-[11px] font-mono text-text-secondary">
+                  LEDGER_INTEGRITY_MONITOR
+                </span>
               </div>
-           </div>
+            </div>
 
-           <div className="flex flex-col gap-6">
-              <div className="vanguard-stats-card p-5 bg-black/40 border border-white/5 rounded-2xl">
-                 <div className="flex justify-between items-center mb-3">
-                    <span className="text-[10px] font-black text-white/30 uppercase tracking-widest">SENT (ĐÃ GỬI)</span>
-                    <BarChart3 size={14} className="text-accent-blue/40" />
-                 </div>
-                 <div className="flex items-baseline gap-2">
-                    <span className="text-3xl font-black italic tracking-tighter text-white tabular-nums">
-                       {formatBytes(status.bandwidth.sent)}
-                    </span>
-                    <span className="text-[10px] font-bold text-accent-blue uppercase animate-pulse">UP</span>
-                 </div>
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => setShowPurgeModal(true)}
+                className="min-h-[38px] px-4 py-1.5 bg-accent-red/12 border border-accent-red/30 rounded-full flex items-center gap-2 hover:bg-accent-red/20 transition-colors text-xs font-bold uppercase text-accent-red cursor-pointer"
+              >
+                <Database size={13} />
+                <span>{t.purge_data_btn || 'Re-Sync'}</span>
+              </button>
+              <span className="status-pill bg-bg-tertiary border border-white/10 text-white">
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    status.sync.state === 'SYNCED' || status.sync.state === 'STREAMING'
+                      ? 'bg-accent-green'
+                      : 'bg-accent-blue'
+                  }`}
+                />
+                {status.sync.state}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-5">
+            <div className="flex flex-col gap-2.5">
+              <div className="flex justify-between items-end">
+                <div>
+                  <span className="text-3xl font-mono font-extrabold text-white tabular-nums">
+                    {syncPercent.toFixed(2)}%
+                  </span>
+                  <span className="block text-[11px] font-bold text-accent-blue uppercase tracking-wider mt-0.5">
+                    SYNC COMPLETION
+                  </span>
+                </div>
+                <div className="text-right">
+                  <span className="text-sm font-mono font-bold text-white tabular-nums">
+                    #{status.sync.current.toLocaleString()} / #{status.sync.target.toLocaleString()}
+                  </span>
+                  <span className="block text-[11px] text-text-muted uppercase">
+                    BLOCK HEIGHT PROGRESS
+                  </span>
+                </div>
               </div>
-
-              <div className="vanguard-stats-card p-5 bg-black/40 border border-white/5 rounded-2xl">
-                 <div className="flex justify-between items-center mb-3">
-                    <span className="text-[10px] font-black text-white/30 uppercase tracking-widest">RECV (ĐÃ NHẬN)</span>
-                    <BarChart3 size={14} className="text-accent-green/40 rotate-180" />
-                 </div>
-                 <div className="flex items-baseline gap-2">
-                    <span className="text-3xl font-black italic tracking-tighter text-white tabular-nums">
-                       {formatBytes(status.bandwidth.recv)}
-                    </span>
-                    <span className="text-[10px] font-bold text-accent-green animate-pulse">DOWN</span>
-                 </div>
+              <div className="h-3 w-full bg-bg-primary rounded-full border border-white/8 overflow-hidden">
+                <div
+                  className="h-full bg-accent-blue transition-all duration-500"
+                  style={{ width: `${syncPercent}%` }}
+                />
               </div>
+            </div>
 
-              <div className="p-6 bg-accent-blue/5 border border-accent-blue/20 rounded-2xl flex flex-col gap-4">
-                 <div className="flex items-center gap-3">
-                    <Cpu size={16} className="text-accent-blue" />
-                    <span className="text-[10px] font-black text-white uppercase tracking-widest italic">HỆ THỐNG CỐT LÕI</span>
-                 </div>
-                 <div className="flex flex-col gap-2">
-                    <div className="flex justify-between text-[11px] font-black italic">
-                       <span className="text-white/40">CPU INTENSITY</span>
-                       <span className="text-accent-blue">{status.cpu_intensity}%</span>
-                    </div>
-                    <div className="h-1 bg-white/5 rounded-full overflow-hidden">
-                       <div className="h-full bg-accent-blue" style={{ width: `${status.cpu_intensity}%` }} />
-                    </div>
-                 </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="p-4 vanguard-stats-card flex flex-col gap-1">
+                <span className="text-[11px] font-bold text-text-secondary uppercase">
+                  FINALIZED HEIGHT
+                </span>
+                <span className="text-lg font-mono font-bold text-white tabular-nums">
+                  #{status.finalized.toLocaleString()}
+                </span>
               </div>
-           </div>
+              <div className="p-4 vanguard-stats-card flex flex-col gap-1">
+                <span className="text-[11px] font-bold text-text-secondary uppercase">
+                  MEMPOOL DEPTH
+                </span>
+                <span className="text-lg font-mono font-bold text-accent-amber tabular-nums">
+                  {status.pending_tx_count} TXs
+                </span>
+              </div>
+              <div className="p-4 vanguard-stats-card flex flex-col gap-1">
+                <span className="text-[11px] font-bold text-text-secondary uppercase">
+                  BLOCK REWARD
+                </span>
+                <span className="text-lg font-mono font-bold text-accent-green tabular-nums">
+                  {(status.block_reward || 0).toLocaleString(undefined, {
+                    minimumFractionDigits: 4,
+                    maximumFractionDigits: 6,
+                  })}{' '}
+                  GO
+                </span>
+              </div>
+            </div>
+          </div>
 
-           <div className="mt-auto flex items-center gap-3 p-4 bg-black/60 border border-white/5 rounded-xl font-mono text-[10px] text-white/30 italic">
-              <Terminal size={14} />
-              <span>LOG: SEEDER_DNS_RESOLVED_OK</span>
-           </div>
+          {/* State Root thật từ Latest Block */}
+          <div className="p-4 bg-bg-tertiary border border-white/8 rounded-xl flex items-start gap-3">
+            <Lock size={17} className="text-accent-blue shrink-0 mt-0.5" />
+            <div className="flex flex-col min-w-0">
+              <span className="text-[11px] font-bold text-accent-blue uppercase tracking-wider">
+                CANONICAL STATE ROOT {latestBlock ? `(#${latestBlock.height})` : ''}
+              </span>
+              <span className="text-xs font-mono text-white/90 break-all mt-0.5">
+                {realStateRoot}
+              </span>
+            </div>
+          </div>
         </div>
-      </div>
 
-      {/* ============================================================ */}
-      {/* ⚓ STATIC PEERS & ISOLATION MODE PANEL */}
-      {/* ============================================================ */}
-      <div className="mt-8 relative">
-        <div className="absolute -inset-1 bg-gradient-to-r from-accent-blue/10 via-accent-green/5 to-accent-blue/10 blur-xl rounded-3xl pointer-events-none" />
-        <div className="relative vanguard-glass border border-white/10 rounded-3xl overflow-hidden p-6">
-          <div className="flex items-center gap-4 mb-6 border-b border-white/5 pb-4">
-            <div className="w-12 h-12 rounded-2xl bg-accent-blue/10 flex items-center justify-center text-accent-blue border border-accent-blue/20">
-              <Globe size={24} />
+        {/* P2P Bandwidth & Core Resource */}
+        <div className="xl:col-span-4 vanguard-glass justify-between gap-5">
+          <div className="flex items-center gap-3 pb-4 border-b border-white/8">
+            <div className="w-10 h-10 rounded-xl bg-accent-green/15 border border-accent-green/25 flex items-center justify-center text-accent-green">
+              <Share2 size={19} />
             </div>
             <div className="flex flex-col">
-              <h3 className="text-xl font-black text-white italic tracking-tight uppercase">
-                {t.static_peers_panel_title}
-              </h3>
-              <span className="text-[9px] font-black text-white/30 uppercase tracking-[0.4em]">
-                {t.static_peers_panel_subtitle}
+              <span className="text-sm font-extrabold uppercase tracking-wide text-white">
+                Băng thông P2P
+              </span>
+              <span className="text-[11px] font-mono text-text-secondary">
+                NETWORK_THROUGHPUT
               </span>
             </div>
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
-            {/* Cột trái: Isolation Mode */}
-            <div className="lg:col-span-5 flex flex-col gap-4">
-              <span className="text-[10px] font-black text-white/40 uppercase tracking-[0.3em]">
-                {t.isolation_mode_label}
-              </span>
-              
-              <div className="flex flex-col gap-3">
-                {[
-                  { mode: 1, label: t.isolation_mode_anchor, desc: t.isolation_mode_anchor_desc },
-                  { mode: 2, label: t.isolation_mode_trust, desc: t.isolation_mode_trust_desc },
-                  { mode: 3, label: t.isolation_mode_strict, desc: t.isolation_mode_strict_desc }
-                ].map((item) => (
-                  <label
-                    key={item.mode}
-                    onClick={() => setIsolationMode(item.mode)}
-                    className={`p-4 rounded-2xl border transition-all cursor-pointer flex flex-col gap-1 relative ${
-                      isolationMode === item.mode
-                        ? 'bg-accent-blue/5 border-accent-blue/40 shadow-[0_0_15px_rgba(0,136,255,0.1)]'
-                        : 'bg-black/20 border-white/5 hover:border-white/10'
-                    }`}
-                  >
-                    <span className="text-xs font-black text-white flex items-center gap-2">
-                      <input
-                        type="radio"
-                        name="isolation_mode"
-                        checked={isolationMode === item.mode}
-                        onChange={() => {}}
-                        className="accent-accent-blue mr-1"
-                      />
-                      {item.label}
-                    </span>
-                    <span className="text-[10px] text-white/50 leading-relaxed pl-6">
-                      {item.desc}
-                    </span>
-                  </label>
-                ))}
-              </div>
-            </div>
-
-            {/* Cột phải: Static Peers List & Add Form */}
-            <div className="lg:col-span-7 flex flex-col gap-6">
-              <div className="flex flex-col gap-4">
-                <span className="text-[10px] font-black text-white/40 uppercase tracking-[0.3em]">
-                  {t.static_peers_list_title}
+          <div className="flex flex-col gap-3">
+            <div className="p-4 vanguard-stats-card flex flex-col gap-1.5">
+              <div className="flex justify-between items-center">
+                <span className="text-[11px] font-bold text-text-secondary uppercase">
+                  SENT (ĐÃ GỬI)
                 </span>
-
-                <div className="max-h-[220px] overflow-y-auto pr-2 flex flex-col gap-2">
-                  {staticPeers.length === 0 ? (
-                    <div className="p-4 bg-white/[0.01] border border-dashed border-white/10 rounded-xl text-center text-xs text-white/30 italic">
-                      {t.lang === 'vi' ? 'Chưa có Node tĩnh nào được thiết lập' : 'No static peers configured'}
-                    </div>
-                  ) : (
-                    staticPeers
-                      .sort((a, b) => a.priority - b.priority)
-                      .map((peer, idx) => (
-                        <div key={idx} className="p-3 bg-black/40 border border-white/5 rounded-xl flex items-center justify-between gap-4 hover:border-white/10 transition-all">
-                          <div className="flex flex-col gap-0.5 min-w-0">
-                            <div className="flex items-center gap-2">
-                              <span className="text-xs font-black text-white truncate">{peer.name}</span>
-                              <span className="text-[9px] font-black text-accent-blue bg-accent-blue/10 px-2 py-0.5 rounded-full">
-                                P{peer.priority}
-                              </span>
-                            </div>
-                            <span className="text-[10px] font-mono text-white/40 truncate">{peer.address}</span>
-                          </div>
-                          <button
-                            onClick={() => handleRemoveStaticPeer(idx)}
-                            className="text-[9px] font-black text-accent-red hover:text-accent-red/80 uppercase tracking-widest cursor-pointer px-2 py-1 bg-accent-red/5 hover:bg-accent-red/10 rounded-lg border border-accent-red/10 transition-all"
-                          >
-                            {t.lang === 'vi' ? 'Xóa' : 'Delete'}
-                          </button>
-                        </div>
-                      ))
-                  )}
-                </div>
+                <BarChart3 size={14} className="text-accent-blue" />
               </div>
+              <div className="flex items-baseline gap-2">
+                <span className="text-2xl font-mono font-bold text-white tabular-nums">
+                  {formatBytes(status.bandwidth.sent)}
+                </span>
+                <span className="text-[11px] font-mono font-bold text-accent-blue">UP</span>
+              </div>
+            </div>
 
-              {/* Form thêm mới */}
-              <div className="p-4 bg-white/[0.02] border border-white/5 rounded-2xl flex flex-col gap-3">
-                <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
-                  <div className="sm:col-span-4">
-                    <input
-                      type="text"
-                      placeholder={t.static_peer_name}
-                      value={newPeerName}
-                      onChange={(e) => setNewPeerName(e.target.value)}
-                      className="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-2 text-xs font-bold text-white focus:border-accent-blue/40 outline-none placeholder:text-white/20"
-                    />
-                  </div>
-                  <div className="sm:col-span-6">
-                    <input
-                      type="text"
-                      placeholder={t.static_peer_address + " (e.g. /ip4/...)"}
-                      value={newPeerAddress}
-                      onChange={(e) => setNewPeerAddress(e.target.value)}
-                      className="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-2 text-xs font-mono text-white focus:border-accent-blue/40 outline-none placeholder:text-white/20"
-                    />
-                  </div>
-                  <div className="sm:col-span-2">
-                    <select
-                      value={newPeerPriority}
-                      onChange={(e) => setNewPeerPriority(parseInt(e.target.value))}
-                      className="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-2 text-xs font-bold text-white focus:border-accent-blue/40 outline-none cursor-pointer"
-                    >
-                      {[1, 2, 3, 4, 5].map(p => (
-                        <option key={p} value={p} className="bg-bg-secondary text-white">P{p}</option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-                
-                <button
-                  onClick={handleAddStaticPeer}
-                  className="py-2.5 bg-white/5 hover:bg-white/10 border border-white/10 rounded-xl text-[9px] font-black uppercase tracking-widest text-white transition-all cursor-pointer"
-                >
-                  {t.static_peer_add_btn}
-                </button>
+            <div className="p-4 vanguard-stats-card flex flex-col gap-1.5">
+              <div className="flex justify-between items-center">
+                <span className="text-[11px] font-bold text-text-secondary uppercase">
+                  RECV (ĐÃ NHẬN)
+                </span>
+                <BarChart3 size={14} className="text-accent-green rotate-180" />
+              </div>
+              <div className="flex items-baseline gap-2">
+                <span className="text-2xl font-mono font-bold text-white tabular-nums">
+                  {formatBytes(status.bandwidth.recv)}
+                </span>
+                <span className="text-[11px] font-mono font-bold text-accent-green">DOWN</span>
+              </div>
+            </div>
+
+            <div className="p-4 bg-accent-blue/8 border border-accent-blue/20 rounded-xl flex flex-col gap-2.5">
+              <div className="flex items-center justify-between">
+                <span className="flex items-center gap-2 text-xs font-bold text-white uppercase">
+                  <Cpu size={15} className="text-accent-blue" />
+                  CPU / CORE LOAD
+                </span>
+                <span className="text-xs font-mono font-bold text-accent-blue tabular-nums">
+                  {status.cpu_intensity}%
+                </span>
+              </div>
+              <div className="h-1.5 bg-bg-primary rounded-full overflow-hidden">
+                <div className="h-full bg-accent-blue" style={{ width: `${status.cpu_intensity}%` }} />
               </div>
             </div>
           </div>
 
-          {/* Action Footer */}
-          <div className="mt-8 pt-4 border-t border-white/5 flex items-center justify-between gap-4">
-            <span className="text-xs font-bold text-accent-green">
-              {configMessage}
+          <div className="p-3.5 bg-bg-primary border border-white/8 rounded-xl font-mono text-xs text-text-secondary flex items-center gap-2.5">
+            <Terminal size={14} className="text-accent-blue shrink-0" />
+            <span className="truncate">
+              PEERS: {status.peers.count} | MODE: {(status.node_mode || 'verify-only').toUpperCase()}
             </span>
+          </div>
+        </div>
+      </div>
+
+      {/* STATIC PEERS & ISOLATION MODE */}
+      <div className="vanguard-glass gap-5">
+        <div className="flex items-center gap-3.5 pb-4 border-b border-white/8">
+          <div className="w-10 h-10 rounded-xl bg-accent-blue/15 border border-accent-blue/25 flex items-center justify-center text-accent-blue">
+            <Globe size={20} />
+          </div>
+          <div className="flex flex-col">
+            <h3 className="text-base font-extrabold text-white uppercase tracking-tight">
+              {t.static_peers_panel_title}
+            </h3>
+            <span className="text-xs text-text-secondary">{t.static_peers_panel_subtitle}</span>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div className="lg:col-span-5 flex flex-col gap-3">
+            <span className="tactical-label">{t.isolation_mode_label}</span>
+            <div className="flex flex-col gap-2.5">
+              {[
+                { mode: 1, label: t.isolation_mode_anchor, desc: t.isolation_mode_anchor_desc },
+                { mode: 2, label: t.isolation_mode_trust, desc: t.isolation_mode_trust_desc },
+                { mode: 3, label: t.isolation_mode_strict, desc: t.isolation_mode_strict_desc },
+              ].map((item) => (
+                <label
+                  key={item.mode}
+                  onClick={() => setIsolationMode(item.mode)}
+                  className={`p-3.5 rounded-xl border transition-colors cursor-pointer flex flex-col gap-1 ${
+                    isolationMode === item.mode
+                      ? 'bg-accent-blue/10 border-accent-blue/40'
+                      : 'bg-bg-tertiary border-white/8 hover:border-white/15'
+                  }`}
+                >
+                  <span className="text-xs font-bold text-white flex items-center gap-2">
+                    <input
+                      type="radio"
+                      name="isolation_mode"
+                      checked={isolationMode === item.mode}
+                      onChange={() => {}}
+                      className="accent-accent-blue"
+                    />
+                    {item.label}
+                  </span>
+                  <span className="text-xs text-text-secondary leading-relaxed pl-5">
+                    {item.desc}
+                  </span>
+                </label>
+              ))}
+            </div>
+          </div>
+
+          <div className="lg:col-span-7 flex flex-col gap-4">
+            <span className="tactical-label">{t.static_peers_list_title}</span>
+
+            <div className="max-h-[220px] overflow-y-auto custom-scrollbar pr-1 flex flex-col gap-2">
+              {sortedStaticPeers.length === 0 ? (
+                <div className="p-4 bg-bg-tertiary border border-dashed border-white/12 rounded-xl text-center text-xs text-text-muted">
+                  {lang === 'vi' ? 'Chưa có Node tĩnh nào được thiết lập' : 'No static peers configured'}
+                </div>
+              ) : (
+                sortedStaticPeers.map((peer, idx) => (
+                  <div
+                    key={`${peer.id}-${idx}`}
+                    className="p-3 bg-bg-tertiary border border-white/8 rounded-xl flex items-center justify-between gap-3"
+                  >
+                    <div className="flex flex-col gap-0.5 min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-bold text-white truncate">{peer.name}</span>
+                        <span className="text-[11px] font-mono font-bold text-accent-blue bg-accent-blue/12 px-2 py-0.5 rounded-full">
+                          P{peer.priority}
+                        </span>
+                      </div>
+                      <span className="text-xs font-mono text-text-secondary truncate">
+                        {peer.address}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveStaticPeer(idx)}
+                      className="min-h-[36px] px-3 py-1.5 text-xs font-bold text-accent-red bg-accent-red/10 hover:bg-accent-red/20 rounded-lg border border-accent-red/20 cursor-pointer shrink-0"
+                    >
+                      {lang === 'vi' ? 'Xóa' : 'Delete'}
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+
+            <div className="p-4 bg-bg-tertiary border border-white/8 rounded-xl flex flex-col gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+                <input
+                  type="text"
+                  placeholder={t.static_peer_name}
+                  value={newPeerName}
+                  onChange={(e) => setNewPeerName(e.target.value)}
+                  className="sm:col-span-4 min-h-[42px] bg-bg-primary border border-white/10 rounded-xl px-3 text-xs text-white focus:border-accent-blue outline-none placeholder:text-text-muted"
+                />
+                <input
+                  type="text"
+                  placeholder={`${t.static_peer_address} (/ip4/.../p2p/...)`}
+                  value={newPeerAddress}
+                  onChange={(e) => setNewPeerAddress(e.target.value)}
+                  className="sm:col-span-6 min-h-[42px] bg-bg-primary border border-white/10 rounded-xl px-3 text-xs font-mono text-white focus:border-accent-blue outline-none placeholder:text-text-muted"
+                />
+                <select
+                  value={newPeerPriority}
+                  onChange={(e) => setNewPeerPriority(parseInt(e.target.value, 10))}
+                  className="sm:col-span-2 min-h-[42px] bg-bg-primary border border-white/10 rounded-xl px-3 text-xs font-bold text-white focus:border-accent-blue outline-none cursor-pointer"
+                >
+                  {[1, 2, 3, 4, 5].map((p) => (
+                    <option key={p} value={p} className="bg-bg-secondary text-white">
+                      P{p}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleAddStaticPeer}
+                className="btn-pill w-full bg-bg-secondary border border-white/12 text-white hover:bg-white/10"
+              >
+                {t.static_peer_add_btn}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div className="pt-4 border-t border-white/8 flex flex-wrap items-center justify-between gap-3">
+          <span className="text-xs font-semibold text-accent-green">{configMessage}</span>
+          <button
+            type="button"
+            onClick={handleSaveConfig}
+            disabled={isSavingConfig}
+            className={`btn-pill ${
+              isSavingConfig
+                ? 'bg-white/5 text-white/30 cursor-not-allowed'
+                : 'bg-accent-blue text-white hover:bg-blue-500'
+            }`}
+          >
+            {isSavingConfig ? 'Đang lưu...' : t.static_peer_save_btn}
+          </button>
+        </div>
+      </div>
+
+      {/* DANGER ZONE: BÀN TAY VÔ HÌNH (SOCIAL CONSENSUS OVERRIDE) */}
+      <div className="vanguard-glass border-accent-red/35 p-0 overflow-hidden">
+        <div className="bg-accent-red/10 p-5 border-b border-accent-red/20 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3.5">
+            <div className="w-11 h-11 rounded-xl bg-accent-red/15 border border-accent-red/30 flex items-center justify-center text-accent-red">
+              <AlertTriangle size={22} />
+            </div>
+            <div className="flex flex-col">
+              <h3 className="text-base font-extrabold text-accent-red uppercase tracking-tight">
+                {t.danger_zone_title}
+              </h3>
+              <span className="text-xs font-mono text-red-300/80">
+                {t.danger_zone_subtitle} • SOCIAL_CONSENSUS_OVERRIDE
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-4">
+            <div className="text-right">
+              <span className="text-[11px] font-semibold text-text-secondary uppercase block">
+                {t.danger_current_height}
+              </span>
+              <span className="text-sm font-mono font-bold text-white tabular-nums">
+                #{status.highest_height}
+              </span>
+            </div>
+            <div className="w-[1px] h-8 bg-white/12" />
+            <div className="text-right">
+              <span className="text-[11px] font-semibold text-text-secondary uppercase block">
+                {t.danger_finalized}
+              </span>
+              <span className="text-sm font-mono font-bold text-accent-amber tabular-nums">
+                #{status.finalized}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div className="p-5 flex flex-col gap-4">
+          <p className="text-xs text-text-secondary leading-relaxed max-w-3xl">
+            {t.danger_zone_desc}
+          </p>
+
+          <div className="flex flex-wrap gap-2">
+            {(
+              [
+                { id: 'blocks', vi: 'Theo số lượng khối', en: 'By block count' },
+                { id: 'height', vi: 'Theo chiều cao đích', en: 'By target height' },
+                { id: 'hash', vi: 'Theo mã băm', en: 'By target hash' },
+              ] as const
+            ).map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => setResetMode(m.id)}
+                className={`min-h-[38px] px-4 py-1.5 rounded-full text-xs font-bold border transition-colors cursor-pointer ${
+                  resetMode === m.id
+                    ? 'bg-accent-red/15 border-accent-red/45 text-accent-red'
+                    : 'bg-bg-tertiary border-white/10 text-text-secondary hover:text-white'
+                }`}
+              >
+                {lang === 'vi' ? m.vi : m.en}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-end gap-3">
+            <div className="flex-1 min-w-[240px] max-w-md">
+              <label className="text-[11px] font-bold text-text-secondary uppercase tracking-wider mb-1.5 block">
+                {resetMode === 'blocks'
+                  ? t.danger_blocks_input || 'Số khối muốn lùi'
+                  : resetMode === 'height'
+                  ? lang === 'vi'
+                    ? 'Chiều cao đích quay về'
+                    : 'Target Height'
+                  : lang === 'vi'
+                  ? 'Mã băm nhánh đúng'
+                  : 'Target Hash'}
+              </label>
+
+              {resetMode === 'blocks' && (
+                <input
+                  type="number"
+                  min="1"
+                  placeholder={t.danger_blocks_placeholder || 'Ví dụ: 5'}
+                  value={blocksToRemove}
+                  onChange={(e) => setBlocksToRemove(e.target.value)}
+                  className="w-full min-h-[44px] bg-bg-tertiary border border-accent-red/25 rounded-xl px-4 text-sm font-mono font-bold text-white focus:border-accent-red outline-none"
+                />
+              )}
+              {resetMode === 'height' && (
+                <input
+                  type="number"
+                  min="0"
+                  max={status.highest_height - 1}
+                  placeholder={`Ví dụ: ${Math.max(0, status.highest_height - 5)}`}
+                  value={targetHeightVal}
+                  onChange={(e) => setTargetHeightVal(e.target.value)}
+                  className="w-full min-h-[44px] bg-bg-tertiary border border-accent-red/25 rounded-xl px-4 text-sm font-mono font-bold text-white focus:border-accent-red outline-none"
+                />
+              )}
+              {resetMode === 'hash' && (
+                <input
+                  type="text"
+                  placeholder="Nhập mã băm 64 ký tự hex..."
+                  value={targetHashVal}
+                  onChange={(e) => setTargetHashVal(e.target.value)}
+                  className="w-full min-h-[44px] bg-bg-tertiary border border-accent-red/25 rounded-xl px-4 text-xs font-mono text-white focus:border-accent-red outline-none"
+                />
+              )}
+            </div>
+
             <button
-              onClick={handleSaveConfig}
-              disabled={isSavingConfig}
-              className={`px-6 py-3 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all duration-300 flex items-center gap-2 cursor-pointer
-                ${isSavingConfig 
-                  ? 'bg-white/5 text-white/20 border border-white/5 cursor-not-allowed'
-                  : 'bg-accent-blue text-white shadow-[0_0_15px_rgba(0,136,255,0.25)] hover:shadow-[0_0_25px_rgba(0,136,255,0.4)] border border-accent-blue/30 hover:scale-105'}`}
+              type="button"
+              onClick={() => {
+                if (isResetInputInvalid) {
+                  notify(
+                    lang === 'vi'
+                      ? 'Vui lòng nhập tham số lùi khối hợp lệ!'
+                      : 'Please enter a valid rollback target!',
+                    'error'
+                  );
+                  return;
+                }
+                setShowResetModal(true);
+                setResetCode('');
+                setResetConfirmed(false);
+                setResetResult(null);
+              }}
+              disabled={isResetInputInvalid}
+              className={`btn-pill ${
+                isResetInputInvalid
+                  ? 'bg-white/5 text-white/25 border border-white/8 cursor-not-allowed'
+                  : 'bg-accent-red text-white hover:bg-red-600'
+              }`}
             >
-              {isSavingConfig ? "..." : t.static_peer_save_btn}
+              <RotateCcw size={15} />
+              <span>{t.danger_reset_btn}</span>
             </button>
           </div>
+
+          <AnimatePresence>
+            {resetResult && (
+              <motion.div
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                className={`p-3.5 rounded-xl border flex items-center gap-3 ${
+                  resetResult.success
+                    ? 'bg-accent-green/10 border-accent-green/30 text-accent-green'
+                    : 'bg-accent-red/10 border-accent-red/30 text-accent-red'
+                }`}
+              >
+                {resetResult.success ? <CheckCircle2 size={18} /> : <AlertTriangle size={18} />}
+                <span className="text-xs font-semibold">{resetResult.message}</span>
+              </motion.div>
+            )}
+          </AnimatePresence>
         </div>
       </div>
 
-      {/* ============================================================ */}
-      {/* 👋 BÀN TAY VÔ HÌNH - DANGER ZONE (INVISIBLE HAND) */}
-      {/* ============================================================ */}
-      <div className="mt-8 relative">
-        {/* Ambient glow */}
-        <div className="absolute -inset-1 bg-gradient-to-r from-red-600/10 via-orange-500/5 to-red-600/10 blur-xl rounded-3xl pointer-events-none" />
-        
-        <div className="relative vanguard-glass border-2 border-accent-red/20 rounded-3xl overflow-hidden">
-          {/* Header strip */}
-          <div className="bg-gradient-to-r from-accent-red/10 via-accent-red/5 to-transparent p-6 border-b border-accent-red/10">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-4">
-                <div className="w-12 h-12 rounded-2xl bg-accent-red/10 flex items-center justify-center text-accent-red border border-accent-red/20 shadow-[0_0_20px_rgba(255,59,48,0.15)]">
-                  <AlertTriangle size={24} className="animate-pulse" />
+      {/* APPROVAL GATE MODAL: PURGE DATA (01900) */}
+      {showPurgeModal && (
+        <div className="fixed inset-0 z-[3000] flex items-center justify-center bg-black/75 liquid-glass p-4">
+          <div className="w-full max-w-md bg-bg-secondary p-6 flex flex-col gap-5 border border-accent-red/35 rounded-2xl">
+            <div className="flex items-start justify-between">
+              <div className="flex items-center gap-3">
+                <div className="w-11 h-11 rounded-xl bg-accent-red/15 border border-accent-red/30 flex items-center justify-center text-accent-red">
+                  <Database size={20} />
                 </div>
-                <div className="flex flex-col">
-                  <h3 className="text-xl font-black text-accent-red italic tracking-tight uppercase">
-                    {t.danger_zone_title}
+                <div>
+                  <h3 className="text-base font-extrabold uppercase text-accent-red">
+                    {t.purge_modal_title}
                   </h3>
-                  <div className="flex items-center gap-2">
-                    <div className="w-1.5 h-1.5 rounded-full bg-accent-red animate-pulse" />
-                    <span className="text-[9px] font-black text-accent-red/60 uppercase tracking-[0.4em]">
-                      {t.danger_zone_subtitle} — SOCIAL_CONSENSUS_OVERRIDE
-                    </span>
-                  </div>
+                  <span className="text-[11px] font-mono text-text-secondary">
+                    APPROVAL_GATE • 01900
+                  </span>
                 </div>
               </div>
-              <div className="flex items-center gap-4">
-                <div className="flex flex-col items-end">
-                  <span className="text-[9px] font-black text-white/30 uppercase tracking-widest">{t.danger_current_height}</span>
-                  <span className="text-sm font-black text-white italic">#{status.highest_height}</span>
-                </div>
-                <div className="w-[1px] h-8 bg-white/10" />
-                <div className="flex flex-col items-end">
-                  <span className="text-[9px] font-black text-white/30 uppercase tracking-widest">{t.danger_finalized}</span>
-                  <span className="text-sm font-black text-accent-amber italic">#{status.finalized}</span>
-                </div>
-              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowPurgeModal(false);
+                  setPurgeCode('');
+                }}
+                className="w-9 h-9 rounded-lg flex items-center justify-center text-text-secondary hover:text-white hover:bg-white/5 cursor-pointer"
+              >
+                <X size={18} />
+              </button>
             </div>
-          </div>
 
-          {/* Content area */}
-          <div className="p-6">
-            <p className="text-xs text-white/50 mb-6 leading-relaxed max-w-2xl">
-              {t.danger_zone_desc}
+            <p className="text-xs text-text-secondary leading-relaxed">
+              {t.purge_modal_desc
+                ? t.purge_modal_desc.replace('{0}', '01900')
+                : 'Hành động này sẽ xóa dữ liệu cục bộ để đồng bộ lại. Nhập 01900 để xác nhận.'}
             </p>
 
-            {/* Chế độ lựa chọn */}
-            <div className="flex gap-2 mb-4">
-              <button
-                onClick={() => setResetMode('blocks')}
-                className={`px-4 py-1.5 rounded-lg text-[9px] font-black uppercase tracking-wider transition-all border cursor-pointer ${
-                  resetMode === 'blocks'
-                    ? 'bg-accent-red/10 border-accent-red/40 text-accent-red shadow-[0_0_15px_rgba(255,59,48,0.15)] font-bold'
-                    : 'bg-white/5 border-white/10 text-white/40 hover:text-white/60'
-                }`}
-              >
-                {t.lang === 'vi' ? 'Theo số lượng khối' : 'By block count'}
-              </button>
-              <button
-                onClick={() => setResetMode('height')}
-                className={`px-4 py-1.5 rounded-lg text-[9px] font-black uppercase tracking-wider transition-all border cursor-pointer ${
-                  resetMode === 'height'
-                    ? 'bg-accent-red/10 border-accent-red/40 text-accent-red shadow-[0_0_15px_rgba(255,59,48,0.15)] font-bold'
-                    : 'bg-white/5 border-white/10 text-white/40 hover:text-white/60'
-                }`}
-              >
-                {t.lang === 'vi' ? 'Theo chiều cao đích' : 'By target height'}
-              </button>
-              <button
-                onClick={() => setResetMode('hash')}
-                className={`px-4 py-1.5 rounded-lg text-[9px] font-black uppercase tracking-wider transition-all border cursor-pointer ${
-                  resetMode === 'hash'
-                    ? 'bg-accent-red/10 border-accent-red/40 text-accent-red shadow-[0_0_15px_rgba(255,59,48,0.15)] font-bold'
-                    : 'bg-white/5 border-white/10 text-white/40 hover:text-white/60'
-                }`}
-              >
-                {t.lang === 'vi' ? 'Theo mã băm' : 'By target hash'}
-              </button>
-            </div>
+            <input
+              type="text"
+              placeholder={
+                t.purge_input_placeholder
+                  ? t.purge_input_placeholder.replace('{0}', '01900')
+                  : 'Nhập mã 01900'
+              }
+              value={purgeCode}
+              onChange={(e) => setPurgeCode(e.target.value)}
+              className="w-full min-h-[46px] bg-bg-tertiary border border-white/12 rounded-xl px-4 text-center text-base font-mono font-bold tracking-[0.35em] text-accent-red focus:border-accent-red outline-none"
+            />
 
-            <div className="flex items-end gap-4">
-              <div className="flex-1 max-w-xs">
-                <label className="text-[9px] font-black text-white/40 uppercase tracking-[0.3em] mb-2 block">
-                  {resetMode === 'blocks'
-                    ? (t.danger_blocks_input || 'SỐ KHỐI MUỐN XÓA')
-                    : resetMode === 'height'
-                    ? (t.lang === 'vi' ? 'CHIỀU CAO ĐÍCH QUAY VỀ' : 'TARGET HEIGHT')
-                    : (t.lang === 'vi' ? 'MÃ BĂM NHÁNH ĐÚNG' : 'TARGET HASH')}
-                </label>
-                {resetMode === 'blocks' && (
-                  <input
-                    type="number"
-                    min="1"
-                    placeholder={t.danger_blocks_placeholder || 'Ví dụ: 5'}
-                    value={blocksToRemove}
-                    onChange={(e) => setBlocksToRemove(e.target.value)}
-                    className="w-full bg-black/60 border border-accent-red/20 rounded-xl px-4 py-3 text-lg font-black text-white tracking-wider focus:border-accent-red/50 outline-none transition-all placeholder:text-white/15"
-                  />
-                )}
-                {resetMode === 'height' && (
-                  <input
-                    type="number"
-                    min="0"
-                    max={status.highest_height - 1}
-                    placeholder={`Ví dụ: ${status.highest_height - 5}`}
-                    value={targetHeightVal}
-                    onChange={(e) => setTargetHeightVal(e.target.value)}
-                    className="w-full bg-black/60 border border-accent-red/20 rounded-xl px-4 py-3 text-lg font-black text-white tracking-wider focus:border-accent-red/50 outline-none transition-all placeholder:text-white/15"
-                  />
-                )}
-                {resetMode === 'hash' && (
-                  <input
-                    type="text"
-                    placeholder="Ví dụ: 0xabc123..."
-                    value={targetHashVal}
-                    onChange={(e) => setTargetHashVal(e.target.value)}
-                    className="w-full bg-black/60 border border-accent-red/20 rounded-xl px-4 py-3 text-xs font-bold text-white tracking-wider focus:border-accent-red/50 outline-none transition-all placeholder:text-white/15"
-                  />
-                )}
-              </div>
-
+            <div className="grid grid-cols-2 gap-3">
               <button
+                type="button"
                 onClick={() => {
-                  if (resetMode === 'blocks') {
-                    const n = parseInt(blocksToRemove);
-                    if (!n || n <= 0) {
-                      alert(t.danger_error_no_blocks || 'Vui lòng nhập số khối hợp lệ!');
-                      return;
-                    }
-                  } else if (resetMode === 'height') {
-                    const h = parseInt(targetHeightVal);
-                    if (isNaN(h) || h <= 0 || h >= status.highest_height) {
-                      alert(t.lang === 'vi' ? 'Vui lòng nhập chiều cao đích hợp lệ!' : 'Please enter a valid target height!');
-                      return;
-                    }
-                  } else {
-                    if (!targetHashVal || targetHashVal.trim().length < 64) {
-                      alert(t.lang === 'vi' ? 'Vui lòng nhập mã băm Target Hash hợp lệ (64 kí tự hex)!' : 'Please enter a valid target hash (64 hex chars)!');
-                      return;
-                    }
-                  }
-                  setShowResetModal(true);
-                  setResetCode('');
-                  setResetConfirmed(false);
-                  setResetResult(null);
+                  setShowPurgeModal(false);
+                  setPurgeCode('');
                 }}
-                disabled={
-                  resetMode === 'blocks'
-                    ? (!blocksToRemove || parseInt(blocksToRemove) <= 0)
-                    : resetMode === 'height'
-                    ? (!targetHeightVal || isNaN(parseInt(targetHeightVal)) || parseInt(targetHeightVal) <= 0 || parseInt(targetHeightVal) >= status.highest_height)
-                    : (!targetHashVal || targetHashVal.trim().length < 64)
-                }
-                className={`px-8 py-3 rounded-xl text-[11px] font-black uppercase tracking-widest transition-all duration-300 flex items-center gap-3 cursor-pointer
-                  ${(resetMode === 'blocks' ? (!blocksToRemove || parseInt(blocksToRemove) <= 0) : resetMode === 'height' ? (!targetHeightVal || isNaN(parseInt(targetHeightVal)) || parseInt(targetHeightVal) <= 0 || parseInt(targetHeightVal) >= status.highest_height) : (!targetHashVal || targetHashVal.trim().length < 64))
-                    ? 'bg-white/5 text-white/20 border border-white/5 cursor-not-allowed' 
-                    : 'bg-gradient-to-r from-red-600 to-orange-600 text-white shadow-[0_0_25px_rgba(255,59,48,0.3)] hover:shadow-[0_0_40px_rgba(255,59,48,0.5)] hover:scale-105 border border-red-400/30'}`}
+                className="btn-pill bg-bg-tertiary border border-white/12 text-white hover:bg-white/10"
               >
-                <RotateCcw size={16} />
-                {t.danger_reset_btn}
+                {t.purge_cancel_btn}
+              </button>
+              <button
+                type="button"
+                onClick={handlePurge}
+                disabled={isPurging || purgeCode !== '01900'}
+                className={`btn-pill ${
+                  isPurging || purgeCode !== '01900'
+                    ? 'bg-white/5 text-white/25 border border-white/8 cursor-not-allowed'
+                    : 'bg-accent-red text-white hover:bg-red-600'
+                }`}
+              >
+                {isPurging ? (lang === 'vi' ? 'Đang xóa...' : 'Purging...') : t.purge_confirm_btn || 'Xóa ngay'}
               </button>
             </div>
-
-            {/* Kết quả sau khi thực hiện */}
-            <AnimatePresence>
-              {resetResult && (
-                <motion.div
-                  initial={{ height: 0, opacity: 0 }}
-                  animate={{ height: 'auto', opacity: 1 }}
-                  exit={{ height: 0, opacity: 0 }}
-                  className={`mt-4 p-4 rounded-xl border flex items-center gap-3 overflow-hidden
-                    ${resetResult.success 
-                      ? 'bg-accent-green/10 border-accent-green/20 text-accent-green' 
-                      : 'bg-accent-red/10 border-accent-red/20 text-accent-red'}`}
-                >
-                  {resetResult.success 
-                    ? <CheckCircle2 size={18} /> 
-                    : <AlertTriangle size={18} />}
-                  <span className="text-xs font-bold">{resetResult.message}</span>
-                </motion.div>
-              )}
-            </AnimatePresence>
           </div>
-        </div>
-      </div>
-
-      {/* MODAL XÁC NHẬN XÓA DATA (01900) */}
-      {showPurgeModal && (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/80 backdrop-blur-md p-4">
-          <motion.div 
-            initial={{ scale: 0.9, opacity: 0 }}
-            animate={{ scale: 1, opacity: 1 }}
-            className="w-full max-w-md vanguard-glass p-6 flex flex-col gap-6 border border-accent-red/30 bg-black/95 rounded-2xl"
-          >
-            <div className="flex flex-col gap-2 items-center text-center">
-              <div className="w-16 h-16 rounded-full bg-accent-red/10 flex items-center justify-center mb-2">
-                <Database size={32} className="text-accent-red animate-pulse" />
-              </div>
-              <h3 className="text-xl font-black uppercase italic tracking-wider text-accent-red">
-                {t.purge_modal_title}
-              </h3>
-              <p className="text-xs text-white/60 mt-2 leading-relaxed">
-                {t.purge_modal_desc ? t.purge_modal_desc.replace('{0}', '01900') : 'Hành động này sẽ xóa toàn bộ dữ liệu. Vui lòng nhập mã xác nhận 01900.'}
-              </p>
-            </div>
-
-            <div className="flex flex-col gap-4">
-              <input 
-                type="text" 
-                placeholder={t.purge_input_placeholder ? t.purge_input_placeholder.replace('{0}', '01900') : 'Nhập mã (01900)'}
-                value={purgeCode}
-                onChange={(e) => setPurgeCode(e.target.value)}
-                className="w-full bg-black/60 border border-white/10 rounded-lg px-4 py-3 text-center text-lg font-black tracking-[0.5em] text-accent-red focus:border-accent-red/50 outline-none"
-              />
-              
-              <div className="grid grid-cols-2 gap-3 mt-4">
-                <button 
-                  onClick={() => { setShowPurgeModal(false); setPurgeCode(''); }}
-                  className="py-3 bg-white/5 border border-white/10 rounded-lg text-[10px] font-black uppercase tracking-widest hover:bg-white/10 transition-all text-white cursor-pointer"
-                >
-                  {t.purge_cancel_btn}
-                </button>
-                <button 
-                  onClick={handlePurge}
-                  disabled={isPurging || purgeCode !== '01900'}
-                  className={`py-3 rounded-lg text-[10px] font-black uppercase tracking-widest transition-all cursor-pointer 
-                    ${isPurging || purgeCode !== '01900' ? 'bg-white/5 text-white/20 cursor-not-allowed' : 'bg-accent-red text-white hover:bg-accent-red/80 shadow-[0_0_15px_var(--accent-red)]'}`}
-                >
-                  {isPurging ? (t.lang === 'vi' ? 'ĐANG XÓA...' : 'PURGING...') : (t.purge_confirm_btn ? t.purge_confirm_btn.toUpperCase() : 'XÓA NGAY')}
-                </button>
-              </div>
-            </div>
-          </motion.div>
         </div>
       )}
 
-      {/* MODAL XÁC NHẬN ĐẢO NGƯỢC THỰC TẠI (INVISIBLE HAND) */}
+      {/* APPROVAL GATE MODAL: EMERGENCY RESET */}
       <AnimatePresence>
         {showResetModal && (
-          <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/85 backdrop-blur-xl p-4">
-            <motion.div 
-              initial={{ scale: 0.85, opacity: 0, y: 20 }}
-              animate={{ scale: 1, opacity: 1, y: 0 }}
-              exit={{ scale: 0.85, opacity: 0, y: 20 }}
-              transition={{ type: 'spring', damping: 25, stiffness: 300 }}
-              className="w-full max-w-lg vanguard-glass flex flex-col border-2 border-accent-red/30 bg-black/98 rounded-3xl overflow-hidden"
+          <div className="fixed inset-0 z-[3000] flex items-center justify-center bg-black/80 liquid-glass p-4">
+            <motion.div
+              initial={{ scale: 0.96, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.96, opacity: 0 }}
+              transition={{ duration: 0.16 }}
+              className="w-full max-w-lg bg-bg-secondary flex flex-col border border-accent-red/40 rounded-2xl overflow-hidden"
             >
-              {/* Modal Header */}
-              <div className="bg-gradient-to-r from-red-900/30 via-orange-900/20 to-red-900/30 p-6 border-b border-accent-red/20">
-                <div className="flex items-center gap-4">
-                  <div className="w-14 h-14 rounded-2xl bg-accent-red/15 flex items-center justify-center border border-accent-red/30">
-                    <AlertTriangle size={28} className="text-accent-red animate-pulse" />
+              <div className="bg-accent-red/12 p-5 border-b border-accent-red/20 flex items-center justify-between">
+                <div className="flex items-center gap-3">
+                  <div className="w-11 h-11 rounded-xl bg-accent-red/15 border border-accent-red/30 flex items-center justify-center text-accent-red">
+                    <AlertTriangle size={22} />
                   </div>
-                  <div className="flex flex-col">
-                    <h3 className="text-lg font-black uppercase italic tracking-wider text-accent-red">
+                  <div>
+                    <h3 className="text-base font-extrabold uppercase text-accent-red">
                       {t.danger_confirm_title}
                     </h3>
-                    <span className="text-[9px] font-bold text-white/30 uppercase tracking-widest">
+                    <span className="text-[11px] font-mono text-text-secondary">
                       IRREVERSIBLE_OPERATION
                     </span>
                   </div>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowResetModal(false);
+                    setResetCode('');
+                    setResetConfirmed(false);
+                    setResetResult(null);
+                  }}
+                  className="w-9 h-9 rounded-lg flex items-center justify-center text-text-secondary hover:text-white hover:bg-white/5 cursor-pointer"
+                >
+                  <X size={18} />
+                </button>
               </div>
 
-              {/* Modal Body */}
-              <div className="p-6 flex flex-col gap-5">
-                {/* Thông tin chi tiết */}
-                <div className="p-4 bg-accent-red/5 border border-accent-red/15 rounded-xl">
-                  <p className="text-xs text-white/70 leading-relaxed">
-                    {resetMode === 'blocks'
-                      ? (t.danger_confirm_desc || '')
-                          .replace('{0}', blocksToRemove)
-                          .replace('{1}', String(status.highest_height))
-                          .replace('{2}', String(status.highest_height - parseInt(blocksToRemove || '0')))
-                      : resetMode === 'height'
-                      ? (t.lang === 'vi' 
-                          ? `Hành động này sẽ xóa các khối để quay về chính xác khối #${targetHeightVal} (xóa ${status.highest_height - parseInt(targetHeightVal)} khối từ #${status.highest_height} về #${targetHeightVal}), gỡ ban toàn mạng và dọn mempool.`
-                          : `This action will delete blocks to revert precisely to block #${targetHeightVal} (removing ${status.highest_height - parseInt(targetHeightVal)} blocks from #${status.highest_height} to #${targetHeightVal}), clear all network bans, and purge mempool.`)
-                      : (t.lang === 'vi'
-                          ? `Hành động này sẽ xóa các khối cục bộ từ chiều cao #${status.highest_height} ngược về Fork Point tương thích với mã băm ${targetHashVal}, sau đó tải lại chuỗi đúng từ Node tĩnh.`
-                          : `This action will delete local blocks from #${status.highest_height} back to the Fork Point corresponding to hash ${targetHashVal}, and then download the correct chain from static nodes.`)}
-                  </p>
+              <div className="p-5 flex flex-col gap-4">
+                <div className="p-3.5 bg-accent-red/8 border border-accent-red/20 rounded-xl text-xs text-white/85 leading-relaxed">
+                  {resetMode === 'blocks'
+                    ? (t.danger_confirm_desc || '')
+                        .replace('{0}', blocksToRemove)
+                        .replace('{1}', String(status.highest_height))
+                        .replace('{2}', String(status.highest_height - parseInt(blocksToRemove || '0', 10)))
+                    : resetMode === 'height'
+                    ? lang === 'vi'
+                      ? `Quay về chính xác khối #${targetHeightVal} (xóa ${status.highest_height - parseInt(targetHeightVal, 10)} khối), gỡ toàn bộ ban peer và làm sạch mempool.`
+                      : `Revert precisely to block #${targetHeightVal} (removing ${status.highest_height - parseInt(targetHeightVal, 10)} blocks), clear bans, and purge mempool.`
+                    : lang === 'vi'
+                    ? `Xóa các khối cục bộ từ #${status.highest_height} về Fork Point khớp với mã băm ${targetHashVal}.`
+                    : `Revert local blocks from #${status.highest_height} to the Fork Point matching hash ${targetHashVal}.`}
                 </div>
 
-                {/* Hiển thị thị giác: Từ → Về */}
-                <div className="flex items-center justify-center gap-4 py-3">
-                  <div className="flex flex-col items-center">
-                    <span className="text-[9px] font-black text-accent-red/60 uppercase tracking-widest mb-1">HIỆN TẠI</span>
-                    <span className="text-2xl font-black text-white italic">#{status.highest_height}</span>
+                <div className="flex items-center justify-center gap-5 py-2 bg-bg-tertiary rounded-xl border border-white/8">
+                  <div className="text-center">
+                    <span className="text-[11px] font-bold text-accent-red block">HIỆN TẠI</span>
+                    <span className="text-xl font-mono font-extrabold text-white">
+                      #{status.highest_height}
+                    </span>
                   </div>
-                  <div className="flex items-center gap-2 text-accent-red">
-                    <div className="w-8 h-[2px] bg-accent-red/40" />
-                    <RotateCcw size={16} className="animate-spin" style={{ animationDuration: '3s' }} />
-                    <div className="w-8 h-[2px] bg-accent-red/40" />
-                  </div>
-                  <div className="flex flex-col items-center">
-                    <span className="text-[9px] font-black text-accent-green/60 uppercase tracking-widest mb-1">MỤC TIÊU</span>
-                    <span className="text-sm font-black text-accent-green italic max-w-[120px] truncate text-center">
-                      {resetMode === 'blocks' 
-                        ? `#${status.highest_height - parseInt(blocksToRemove || '0')}`
-                        : resetMode === 'height' 
+                  <RotateCcw size={18} className="text-accent-red" />
+                  <div className="text-center">
+                    <span className="text-[11px] font-bold text-accent-green block">MỤC TIÊU</span>
+                    <span className="text-base font-mono font-extrabold text-accent-green">
+                      {resetMode === 'blocks'
+                        ? `#${status.highest_height - parseInt(blocksToRemove || '0', 10)}`
+                        : resetMode === 'height'
                         ? `#${targetHeightVal}`
                         : `${targetHashVal.slice(0, 12)}...`}
                     </span>
                   </div>
                 </div>
 
-                {/* Checkbox xác nhận */}
-                <div className="flex items-start gap-3 p-3 bg-black/40 border border-white/5 rounded-xl hover:border-accent-red/20 transition-all">
+                <label
+                  htmlFor="reset-confirm-checkbox"
+                  className="flex items-start gap-3 p-3 bg-bg-tertiary border border-white/8 rounded-xl cursor-pointer"
+                >
                   <input
                     id="reset-confirm-checkbox"
                     type="checkbox"
                     checked={resetConfirmed}
                     onChange={(e) => setResetConfirmed(e.target.checked)}
-                    className="mt-0.5 w-4 h-4 accent-red-500 cursor-pointer"
+                    className="mt-0.5 w-4 h-4 accent-red-500 cursor-pointer shrink-0"
                   />
-                  <label 
-                    htmlFor="reset-confirm-checkbox"
-                    className="text-[11px] text-white/60 font-bold leading-relaxed cursor-pointer select-none"
-                  >
+                  <span className="text-xs text-white/80 leading-relaxed select-none">
                     {t.danger_confirm_warning}
-                  </label>
-                </div>
+                  </span>
+                </label>
 
-                {/* Input mã xác nhận */}
-                <div className="flex flex-col gap-2">
-                  <label className="text-[9px] font-black text-white/40 uppercase tracking-[0.3em]">
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-[11px] font-bold text-text-secondary uppercase tracking-wider">
                     {t.danger_code_label} (01900)
                   </label>
                   <input
                     type="text"
-                    placeholder={t.purge_input_placeholder ? t.purge_input_placeholder.replace('{0}', '01900') : 'Nhập mã (01900)'}
+                    placeholder="Nhập mã 01900"
                     value={resetCode}
                     onChange={(e) => setResetCode(e.target.value)}
-                    className="w-full bg-black/60 border border-accent-red/20 rounded-xl px-4 py-3 text-center text-xl font-black tracking-[0.5em] text-accent-red focus:border-accent-red/50 outline-none transition-all placeholder:text-white/20 placeholder:tracking-normal placeholder:font-normal placeholder:text-sm"
+                    className="w-full min-h-[46px] bg-bg-tertiary border border-accent-red/25 rounded-xl px-4 text-center text-base font-mono font-bold tracking-[0.35em] text-accent-red focus:border-accent-red outline-none"
                   />
                 </div>
 
-                {/* Hiển thị lỗi/thành công trực tiếp trong Modal */}
                 {resetResult && !resetResult.success && (
-                  <div className="p-3 bg-red-500/10 border border-red-500/30 rounded-xl flex items-start gap-3">
-                    <AlertTriangle size={16} className="text-red-400 mt-0.5 flex-shrink-0" />
-                    <p className="text-xs text-red-300 font-bold leading-relaxed">{resetResult.message}</p>
+                  <div className="p-3 bg-accent-red/12 border border-accent-red/30 rounded-xl flex items-start gap-2.5 text-xs text-red-200">
+                    <AlertTriangle size={16} className="text-accent-red shrink-0 mt-0.5" />
+                    <span>{resetResult.message}</span>
                   </div>
                 )}
 
-                {/* Action buttons */}
-                <div className="grid grid-cols-2 gap-4 mt-2">
+                <div className="grid grid-cols-2 gap-3 pt-1">
                   <button
+                    type="button"
                     onClick={() => {
                       setShowResetModal(false);
                       setResetCode('');
                       setResetConfirmed(false);
                       setResetResult(null);
                     }}
-                    className="py-3.5 bg-white/5 border border-white/10 rounded-xl text-[10px] font-black uppercase tracking-widest hover:bg-white/10 transition-all text-white cursor-pointer"
+                    className="btn-pill bg-bg-tertiary border border-white/12 text-white hover:bg-white/10"
                   >
                     {t.danger_cancel_btn}
                   </button>
                   <button
+                    type="button"
                     onClick={handleEmergencyReset}
                     disabled={isResetting || resetCode !== '01900' || !resetConfirmed}
-                    className={`py-3.5 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all duration-300 flex items-center justify-center gap-2 cursor-pointer
-                      ${isResetting || resetCode !== '01900' || !resetConfirmed
-                        ? 'bg-white/5 text-white/20 border border-white/5 cursor-not-allowed'
-                        : 'bg-gradient-to-r from-red-600 to-orange-600 text-white shadow-[0_0_20px_rgba(255,59,48,0.4)] hover:shadow-[0_0_35px_rgba(255,59,48,0.6)] border border-red-400/30'}`}
+                    className={`btn-pill ${
+                      isResetting || resetCode !== '01900' || !resetConfirmed
+                        ? 'bg-white/5 text-white/25 border border-white/8 cursor-not-allowed'
+                        : 'bg-accent-red text-white hover:bg-red-600'
+                    }`}
                   >
                     {isResetting ? (
                       <>
-                        <RotateCcw size={14} className="animate-spin" />
-                        {t.danger_processing}
+                        <RotateCcw size={15} className="animate-spin" />
+                        <span>{t.danger_processing}</span>
                       </>
                     ) : (
                       <>
-                        <AlertTriangle size={14} />
-                        {t.danger_confirm_btn}
+                        <AlertTriangle size={15} />
+                        <span>{t.danger_confirm_btn}</span>
                       </>
                     )}
                   </button>

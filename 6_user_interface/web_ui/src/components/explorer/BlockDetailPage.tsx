@@ -154,7 +154,12 @@ const BlockDetailPage: React.FC<BlockDetailPageProps> = ({ height, onBack, onTxC
                 onClick={() => onTxClick(tx)}
                 className="grid grid-cols-5 gap-2 px-3 py-3 border border-white/[0.03] rounded-xl cursor-pointer hover:border-white/10 transition-all"
               >
-                <span className="text-[9px] mono text-accent-blue truncate">{truncHash(tx.id)}</span>
+                <span className="text-[9px] mono text-accent-blue truncate flex items-center gap-1">
+                  {truncHash(tx.id)}
+                  {Number(tx.version) === 2 && (
+                    <span className="px-1 py-0.5 rounded bg-accent-green/15 text-accent-green font-bold text-[7px]">V2</span>
+                  )}
+                </span>
                 <span
                   className="text-[9px] mono text-white/60 truncate cursor-pointer hover:text-accent-blue"
                   onClick={(e) => { e.stopPropagation(); onAddressClick('0x' + tx.sender); }}

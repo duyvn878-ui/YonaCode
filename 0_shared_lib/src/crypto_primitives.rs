@@ -10,9 +10,35 @@
 
 use blake3;
 use ed25519_dalek::{VerifyingKey, Signature, Verifier, SigningKey, Signer};
+use fips204::ml_dsa_65;
+use fips204::traits::{KeyGen as PqcKeyGen, SerDes as PqcSerDes, Signer as PqcSigner, Verifier as PqcVerifier};
 
 
 pub const GENZ_POW_CONTEXT: &str = "BTC GenZ Toi Gian PoW v1.0";
+
+/// Mốc chiều cao kích hoạt Hardfork Kháng Lượng Tử (ML-DSA-65 / TX Version 2).
+/// GHI CHÚ VẬN HÀNH: Hiện để ở chế độ chờ (`u64::MAX`) để bảo đảm an toàn đồng thuận cho mạng đang chạy;
+/// sẽ được kích hoạt khi sẵn sàng cho việc fork mạng lưới để tích hợp mật mã Kháng Lượng Tử.
+pub const PQC_HARDFORK_HEIGHT: u64 = u64::MAX;
+
+/// Chuỗi ngữ cảnh tách miền (Domain Separation) dẫn xuất Seed 32-byte cho ví ML-DSA-65 từ BIP39 Seed 64-byte.
+/// Tại sao: Tuyệt đối không dùng chung Seed 32-byte với Ed25519 để tránh lộ chéo khóa khi Ed25519 bị lượng tử phá.
+pub const PQC_WALLET_SEED_CONTEXT: &str = "YonaCode PQC ML-DSA-65 Wallet Seed v2";
+
+/// Chuỗi ngữ cảnh băm địa chỉ ví 32-byte từ khóa công khai ML-DSA-65 (1952 bytes).
+/// Tại sao: Giữ địa chỉ đúng 32 bytes tương thích 100% cây JMT/RocksDB và ẩn khóa công khai sau lớp băm BLAKE3.
+pub const PQC_ADDRESS_CONTEXT: &str = "YonaCode PQC ML-DSA-65 Address v2";
+
+/// Kích thước chuẩn NIST FIPS 204 cho tham số ML-DSA-65 (CRYSTALS-Dilithium3)
+pub const MLDSA65_SEED_LEN: usize = 32;
+pub const MLDSA65_PK_LEN: usize = ml_dsa_65::PK_LEN;   // 1952 bytes
+pub const MLDSA65_SIG_LEN: usize = ml_dsa_65::SIG_LEN; // 3309 bytes
+
+/// Kiểm tra xem giao dịch Kháng Lượng Tử (Version 2) đã được kích hoạt ở chiều cao khối `height` hay chưa
+#[inline]
+pub fn is_pqc_active(height: u64) -> bool {
+    height >= PQC_HARDFORK_HEIGHT
+}
 
 
 // Hex: 2bc1cd01f2da4cb6747e051d095f1c2327ffff330feafcc75ea46f582a5b6cbc
@@ -317,6 +343,142 @@ pub fn verify_ed25519_batch(pub_keys: &[[u8; 32]], messages: &[[u8; 32]], sigs: 
     ed25519_dalek::verify_batch(&v_msgs, &v_sigs, &v_keys).is_ok()
 }
 
+/// Dẫn xuất Seed 32-byte cách ly cho ví Kháng Lượng Tử ML-DSA-65 từ BIP39 Seed (64 bytes).
+pub fn derive_mldsa65_seed_from_bip39(bip39_seed: &[u8]) -> [u8; MLDSA65_SEED_LEN] {
+    blake3::derive_key(PQC_WALLET_SEED_CONTEXT, bip39_seed)
+}
+
+/// Tính địa chỉ ví 32-byte tất định từ khóa công khai ML-DSA-65 (1952 bytes).
+pub fn derive_mldsa65_address(pub_key: &[u8; MLDSA65_PK_LEN]) -> [u8; 32] {
+    blake3::derive_key(PQC_ADDRESS_CONTEXT, pub_key)
+}
+
+/// Sinh cặp khóa ML-DSA-65 (FIPS 204 Algorithm 6) tất định từ Seed 32-byte.
+pub fn derive_mldsa65_keypair_from_seed(seed: &[u8; MLDSA65_SEED_LEN]) -> ([u8; MLDSA65_PK_LEN], ml_dsa_65::PrivateKey) {
+    let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(seed);
+    (pk.into_bytes(), sk)
+}
+
+/// Ký tất định thông điệp theo chuẩn NIST FIPS 204 Pure ML-DSA-65 (ctx rỗng, rnd = [0u8; 32]).
+/// Tại sao dùng chữ ký tất định: Bảo đảm kết quả kiểm thử đồng nhất bit-for-bit giữa Rust (fips204) và Go (circl).
+pub fn sign_mldsa65_deterministic(seed: &[u8; MLDSA65_SEED_LEN], message: &[u8]) -> Result<([u8; MLDSA65_PK_LEN], [u8; MLDSA65_SIG_LEN]), &'static str> {
+    let (pk_bytes, sk) = derive_mldsa65_keypair_from_seed(seed);
+    let sig = sk.try_sign_with_seed(&[0u8; 32], message, b"")?;
+    Ok((pk_bytes, sig))
+}
+
+/// Xác thực chữ ký Kháng Lượng Tử ML-DSA-65 (FIPS 204 Pure ML-DSA, ctx rỗng) kèm bộ nhớ đệm chống bão CPU.
+pub fn verify_mldsa65_signature(pub_key: &[u8], message: &[u8], sig: &[u8]) -> bool {
+    if pub_key.len() != MLDSA65_PK_LEN || sig.len() != MLDSA65_SIG_LEN {
+        return false;
+    }
+
+    // 1. Tính khóa cache riêng biệt (gắn tiền tố miền để không va chạm khóa cache Ed25519)
+    let mut hasher = blake3::Hasher::new_derive_key("YonaCode PQC ML-DSA-65 SigCache v2");
+    hasher.update(pub_key);
+    hasher.update(message);
+    hasher.update(sig);
+    let cache_key: [u8; 32] = *hasher.finalize().as_bytes();
+
+    // 2. Tra cứu nhanh trong SIG_CACHE dùng chung
+    {
+        let cache_read = SIG_CACHE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(&valid) = cache_read.get(&cache_key) {
+            return valid;
+        }
+    }
+
+    // 3. Giải mã khóa công khai và xác thực theo chuẩn NIST FIPS 204
+    let pk_arr: [u8; MLDSA65_PK_LEN] = match pub_key.try_into() {
+        Ok(arr) => arr,
+        Err(_) => return false,
+    };
+    let sig_arr: [u8; MLDSA65_SIG_LEN] = match sig.try_into() {
+        Ok(arr) => arr,
+        Err(_) => return false,
+    };
+
+    let result = match ml_dsa_65::PublicKey::try_from_bytes(pk_arr) {
+        Ok(vk) => vk.verify(message, &sig_arr, b""),
+        Err(_) => false,
+    };
+
+    // 4. Lưu kết quả vào cache không gây nghẽn khóa ghi
+    if let Ok(mut cache_write) = SIG_CACHE.try_write() {
+        if cache_write.len() > 100_000 {
+            cache_write.clear();
+        }
+        cache_write.insert(cache_key, result);
+    }
+
+    result
+}
+
+/// Xác thực chữ ký giao dịch thống nhất cho cả Version 1 (Ed25519) và Version 2 (ML-DSA-65).
+/// Tại sao tập trung tại một hàm: Đảm bảo execute_block_internal, validate_transaction_batch và validate_transaction_sig
+/// luôn thi hành cùng một quy tắc mật mã duy nhất (Single Source of Truth).
+pub fn verify_transaction_signature_by_version(
+    tx: &Transaction,
+    sender_addr: &[u8; 32],
+    signing_hash: &[u8; 32],
+) -> Result<(), String> {
+    let sig = match &tx.signature {
+        Some(s) => &s.value,
+        None => return Err("Missing Signature".to_string()),
+    };
+
+    match tx.version {
+        1 => {
+            // Tại sao bắt buộc sender_pubkey phải rỗng ở Version 1:
+            // Hàm calculate_signing_hash của V1 không băm trường sender_pubkey để bảo toàn tương thích ngược.
+            // Nếu cho phép đính kèm sender_pubkey khác rỗng, kẻ tấn công trung gian trên mạng P2P có thể nhồi dữ liệu rác
+            // vào giao dịch V1 hợp lệ mà không làm mất hiệu lực chữ ký Ed25519 hay TxID (Block Body Malleability / Witness Stuffing DoS).
+            if !tx.sender_pubkey.is_empty() {
+                return Err(format!(
+                    "Version 1 transaction must not contain sender_pubkey (got {} bytes)",
+                    tx.sender_pubkey.len()
+                ));
+            }
+            if sig.len() != 64 {
+                return Err(format!("Invalid Ed25519 Signature Length: {} (expected 64)", sig.len()));
+            }
+            let mut sig_bytes = [0u8; 64];
+            sig_bytes.copy_from_slice(sig);
+            if !verify_ed25519_signature(sender_addr, signing_hash, &sig_bytes) {
+                return Err("Invalid Ed25519 Signature".to_string());
+            }
+            Ok(())
+        }
+        2 => {
+            if tx.sender_pubkey.len() != MLDSA65_PK_LEN {
+                return Err(format!(
+                    "Invalid ML-DSA-65 Public Key Length: {} (expected {})",
+                    tx.sender_pubkey.len(),
+                    MLDSA65_PK_LEN
+                ));
+            }
+            if sig.len() != MLDSA65_SIG_LEN {
+                return Err(format!(
+                    "Invalid ML-DSA-65 Signature Length: {} (expected {})",
+                    sig.len(),
+                    MLDSA65_SIG_LEN
+                ));
+            }
+            let pk_arr: &[u8; MLDSA65_PK_LEN] = tx.sender_pubkey.as_slice().try_into()
+                .map_err(|_| "Invalid ML-DSA-65 Public Key slice".to_string())?;
+            let derived_addr = derive_mldsa65_address(pk_arr);
+            if &derived_addr != sender_addr {
+                return Err("ML-DSA-65 Public Key does not match Sender Address".to_string());
+            }
+            if !verify_mldsa65_signature(&tx.sender_pubkey, signing_hash, sig) {
+                return Err("Invalid ML-DSA-65 Signature".to_string());
+            }
+            Ok(())
+        }
+        v => Err(format!("Unsupported Transaction Version: {}", v)),
+    }
+}
+
 use crate::proto::transaction::Transaction;
 use prost::Message;
 
@@ -363,10 +525,15 @@ pub fn calculate_signing_hash(tx: &Transaction) -> [u8; 32] {
     // 9. Chain ID (uint64)
     buf.extend_from_slice(&tx.chain_id.to_le_bytes());
 
-    // 10. Băm Blake3 Vanguard
-    let hash = calculate_blake3_hash_vanguard(&buf);
-    // println!("🛡️  [NATIVE-DEBUG] Signing Hash (Vanguard Mode) = {}", hex::encode(hash));
-    hash
+    // 10. [PQC-V2] Chỉ nối thêm khóa công khai ML-DSA-65 khi tx.version == 2
+    // Tại sao: Bảo toàn 100% bit-for-bit mã băm ký và TxID cho toàn bộ giao dịch lịch sử Version 1.
+    if tx.version == 2 {
+        buf.extend_from_slice(&(tx.sender_pubkey.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&tx.sender_pubkey);
+    }
+
+    // 11. Băm Blake3 Vanguard
+    calculate_blake3_hash_vanguard(&buf)
 }
 /// [VANGUARD-V2] Tính toán TxID ổn định (Stable TxID)
 /// Tại sao: TxID không được phép phụ thuộc vào cao độ khối (height) để đảm bảo 
@@ -400,6 +567,7 @@ mod tests {
             signature: Some(Signature {
                 value: vec![9u8; 64],
             }),
+            sender_pubkey: Vec::new(),
         };
         let hash = calculate_signing_hash(&tx);
         println!("RUST_TEST_VECTOR_HASH = {}", hex::encode(hash));

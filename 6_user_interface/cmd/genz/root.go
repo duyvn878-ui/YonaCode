@@ -93,8 +93,8 @@ func findProjectRoot() (string, error) {
 }
 
 func Execute() {
-	// [VANGUARD-LOGGING] Mặc định ghi log ra Console để bảo vệ SSD (SSD Wear Prevention)
-	log.SetOutput(os.Stderr)
+	// [VANGUARD-LOGGING] Mặc định ghi log ra Console qua DualLangWriter (hỗ trợ chuyển đổi VI / EN / Dual tức thì)
+	log.SetOutput(i18n.NewDualLangWriter(os.Stderr))
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
 
 	if len(os.Args) == 1 {

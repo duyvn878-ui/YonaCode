@@ -1,18 +1,20 @@
 import React, { useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { X, ShieldCheck, Copy, CheckCircle2, AlertTriangle, Key } from 'lucide-react';
+import { X, ShieldCheck, Copy, CheckCircle2, AlertTriangle, Key, Shield } from 'lucide-react';
 import { useLanguage } from '../../LanguageContext';
+import type { WalletKeyType } from '../../api';
 
 interface WalletCreateModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onCreate: (password: string, passphrase: string) => Promise<string>;
+  onCreate: (password: string, passphrase: string, walletType: WalletKeyType) => Promise<string>;
 }
 
 const WalletCreateModal: React.FC<WalletCreateModalProps> = ({ isOpen, onClose, onCreate }) => {
   const [copied, setCopied] = useState(false);
   const [password, setPassword] = useState('');
   const [passphrase, setPassphrase] = useState('');
+  const [walletType, setWalletType] = useState<WalletKeyType>('ed25519');
   const [error, setError] = useState('');
   const [mnemonic, setMnemonic] = useState('');
   const [isCreating, setIsCreating] = useState(false);
@@ -32,7 +34,7 @@ const WalletCreateModal: React.FC<WalletCreateModalProps> = ({ isOpen, onClose, 
     setError('');
     setIsCreating(true);
     try {
-      const generatedMnemonic = await onCreate(password, passphrase);
+      const generatedMnemonic = await onCreate(password, passphrase, walletType);
       setMnemonic(generatedMnemonic);
     } catch (e: any) {
       setError(e.message || "Failed to create wallet");
@@ -44,6 +46,8 @@ const WalletCreateModal: React.FC<WalletCreateModalProps> = ({ isOpen, onClose, 
   const resetAndClose = () => {
     setMnemonic('');
     setPassword('');
+    setPassphrase('');
+    setWalletType('ed25519');
     setError('');
     onClose();
   };
@@ -98,6 +102,71 @@ const WalletCreateModal: React.FC<WalletCreateModalProps> = ({ isOpen, onClose, 
             {!mnemonic ? (
 
                 <div className="vanguard-flex-v vanguard-gap-medium py-4">
+                  {/* Chọn loại ví: Chuẩn Ed25519 (V1) hoặc Kháng Lượng Tử ML-DSA-65 (V2) */}
+                  <div className="vanguard-flex-v vanguard-gap-tiny">
+                    <label className="text-[10px] uppercase font-black tracking-widest text-text-secondary pl-1">
+                      {lang === 'vi'
+                        ? 'CHUẨN MẬT MÃ VÍ (CRYPTOGRAPHIC SCHEME)'
+                        : lang === 'zh'
+                        ? '钱包密码学标准 (CRYPTOGRAPHIC SCHEME)'
+                        : 'WALLET CRYPTOGRAPHIC SCHEME'}
+                    </label>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setWalletType('ed25519')}
+                        className={`min-h-[64px] p-4 rounded-2xl border text-left transition-colors cursor-pointer ${
+                          walletType === 'ed25519'
+                            ? 'bg-accent-blue/15 border-accent-blue text-white'
+                            : 'bg-black/40 border-white/10 text-text-secondary hover:border-white/25'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-black uppercase tracking-wider text-white">
+                            {lang === 'vi' ? 'Ví Tiêu Chuẩn (V1)' : lang === 'zh' ? '标准钱包 (V1)' : 'Standard Wallet (V1)'}
+                          </span>
+                          <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-accent-blue/20 text-accent-blue">
+                            ED25519
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-text-secondary mt-1.5 leading-snug">
+                          {lang === 'vi'
+                            ? 'Phí chuẩn 250–1000 VNT · Gửi & nhận ngay lập tức.'
+                            : lang === 'zh'
+                            ? '标准费率 250–1000 VNT · 立即可收发交易。'
+                            : 'Standard fee 250–1000 VNT · Immediate send & receive.'}
+                        </p>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setWalletType('mldsa65')}
+                        className={`min-h-[64px] p-4 rounded-2xl border text-left transition-colors cursor-pointer ${
+                          walletType === 'mldsa65'
+                            ? 'bg-accent-green/15 border-accent-green text-white'
+                            : 'bg-black/40 border-white/10 text-text-secondary hover:border-white/25'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-black uppercase tracking-wider text-white flex items-center gap-1.5">
+                            <Shield size={13} className="text-accent-green" />
+                            {lang === 'vi' ? 'Ví Kháng Lượng Tử (V2)' : lang === 'zh' ? '抗量子金库 (V2)' : 'Quantum Vault (V2)'}
+                          </span>
+                          <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-accent-green/20 text-accent-green">
+                            ML-DSA-65
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-text-secondary mt-1.5 leading-snug">
+                          {lang === 'vi'
+                            ? 'NIST FIPS 204 · Nhận coin ngay, chi tiêu x3 phí (750–3000 VNT) khi mở Hardfork.'
+                            : lang === 'zh'
+                            ? 'NIST FIPS 204 · 立即接收资金，硬分叉激活后 3x 费率 (750–3000 VNT) 支出。'
+                            : 'NIST FIPS 204 · Receive now; 3x fee (750–3000 VNT) spending upon Hardfork.'}
+                        </p>
+                      </button>
+                    </div>
+                  </div>
+
                   <div className="vanguard-flex-v vanguard-gap-tiny">
                     <label className="text-[10px] uppercase font-black tracking-widest text-text-secondary pl-1">
                       {t.password_label || "WALLET PIN (FILE ENCRYPTION)"}

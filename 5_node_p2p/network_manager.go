@@ -766,13 +766,31 @@ func (n *NetworkManager) StartBlockInbox() {
 				return pubsub.ValidationReject
 			}
 
-			// [SECURITY-VANGUARD] Chốt chặn phí tối thiểu và Tầng phí (Consensus Rule) - Tự check ở lớp Go để tránh I/O penalty và gRPC timeout
-			if tx.Fee != 250 && tx.Fee != 500 && tx.Fee != 1000 {
-				n.punishPeer(id, fmt.Sprintf("Phí giao dịch không hợp lệ (%d VNT). Phải là 250, 500 hoặc 1000.", tx.Fee))
+			// [SECURITY-VANGUARD] Chốt chặn phiên bản giao dịch & cổng kích hoạt Hardfork Kháng Lượng Tử (PQC V2)
+			if tx.Version != 1 && tx.Version != 2 {
+				n.punishPeer(id, fmt.Sprintf("Phiên bản giao dịch không được hỗ trợ (Version: %d)", tx.Version))
+				return pubsub.ValidationReject
+			}
+			if tx.Version == 2 {
+				nextHeight := uint64(0)
+				if n.Bridge != nil {
+					nextHeight = n.Bridge.GetCurrentVersion() + 1
+				}
+				if !IsPqcActive(nextHeight) {
+					// Tại sao dùng ValidationIgnore thay vì punishPeer: Nếu node cục bộ chậm hơn mạng 1-2 khối
+					// ngay ranh giới chiều cao kích hoạt Hardfork, việc phạt peer sẽ gây cấm nhầm peer trung thực.
+					P2PLog("[P2P-TX-VALIDATOR] Bỏ qua giao dịch PQC V2 trước chiều cao kích hoạt Hardfork (height=%d < %d)", nextHeight, PqcHardforkHeight)
+					return pubsub.ValidationIgnore
+				}
+			}
+
+			// [SECURITY-VANGUARD] Chốt chặn phí tối thiểu và Tầng phí theo phiên bản (V1: 250/500/1000, V2 PQC: 750/1500/3000)
+			if !IsValidFeeForVersion(tx.Fee, tx.Version) {
+				n.punishPeer(id, fmt.Sprintf("Phí giao dịch không hợp lệ (%d VNT cho Version %d).", tx.Fee, tx.Version))
 				return pubsub.ValidationReject
 			}
 
-			// [BẢO MẬT] Xác thực chữ ký bằng Go Native (Chốt chặn phòng thủ Gossip)
+			// [BẢO MẬT] Xác thực chữ ký bằng Go Native (Chốt chặn phòng thủ Gossip - hỗ trợ cả Ed25519 V1 & ML-DSA-65 V2)
 			// Tại sao: Ngăn chặn kẻ tấn công phát tán giao dịch giả mạo chữ ký (Signature Bomb DoS) qua mạng P2P,
 			// bảo vệ gRPC IPC không bị nghẽn và loại bỏ việc lan truyền giao dịch giả mạo sang các peer khác.
 			if !VerifySignatureNative(&tx) {
