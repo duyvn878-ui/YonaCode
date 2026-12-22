@@ -38,7 +38,11 @@ import (
 	"lukechampine.com/blake3"
 )
 
-const RustCryptoContext = "BTC GenZ Toi Gian PoW v1.0"
+const (
+	RustCryptoContext = "BTC GenZ Toi Gian PoW v1.0"
+	// PqcHardforkHeight phải đồng bộ 100% với Rust Core (0_shared_lib/src/crypto_primitives.rs) và Go P2P (5_node_p2p/constants.go)
+	PqcHardforkHeight uint64 = 95000
+)
 
 // GatewayTx đại diện cho một giao dịch chuẩn hóa phục vụ giao diện người dùng (UI) của ví
 type GatewayTx struct {
@@ -310,15 +314,17 @@ func handleStatus(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"current_height":   status.CurrentHeight,
-		"finalized_height": status.FinalizedHeight,
-		"peer_count":       status.PeerCount,
-		"difficulty":       status.Difficulty,
-		"version":          status.Version,
-		"is_mining":        status.IsMining,
-		"hashrate":         status.Hashrate,
-		"sync_progress":    100, // Gateway mặc định là đã đồng bộ hóa hoàn toàn khi có kết quả trả về
-		"tip_hash":         tipHashHex,
+		"current_height":      status.CurrentHeight,
+		"finalized_height":    status.FinalizedHeight,
+		"peer_count":          status.PeerCount,
+		"difficulty":          status.Difficulty,
+		"version":             status.Version,
+		"is_mining":           status.IsMining,
+		"hashrate":            status.Hashrate,
+		"sync_progress":       100, // Gateway mặc định là đã đồng bộ hóa hoàn toàn khi có kết quả trả về
+		"tip_hash":            tipHashHex,
+		"pqc_hardfork_height": PqcHardforkHeight,
+		"pqc_active":          status.CurrentHeight+1 >= PqcHardforkHeight,
 	})
 }
 
@@ -689,24 +695,29 @@ type PrepareTxRequest struct {
 	Sender       string `json:"sender"`
 	Receiver     string `json:"receiver"`
 	Amount       uint64 `json:"amount"` // Số tiền tính bằng VNT (1 GO = 100,000,000 VNT)
+	BaseFee      uint64 `json:"base_fee,omitempty"`
 	SenderPubkey string `json:"sender_pubkey,omitempty"`
 }
 
 // Cấu trúc phản hồi bản nháp giao dịch đã đóng gói
 type PrepareTxResponse struct {
-	Success         bool   `json:"success"`
-	Error           string `json:"error,omitempty"`
-	Version         uint64 `json:"version"`
-	Sender          string `json:"sender"`
-	Receiver        string `json:"receiver"`
-	Amount          uint64 `json:"amount"`
-	Fee             uint64 `json:"fee"`
-	CreationFee     uint64 `json:"creation_fee"`
-	Nonce           uint64 `json:"nonce"`
-	Timestamp       uint64 `json:"timestamp"`
-	RecentBlockHash string `json:"recent_block_hash"`
-	SigningHash     string `json:"signing_hash"`
-	ChainId         uint64 `json:"chain_id"`
+	Success           bool   `json:"success"`
+	Error             string `json:"error,omitempty"`
+	Version           uint64 `json:"version"`
+	FeeMultiplier     uint64 `json:"fee_multiplier,omitempty"`
+	PqcActive         bool   `json:"pqc_active,omitempty"`
+	PqcHardforkHeight uint64 `json:"pqc_hardfork_height,omitempty"`
+	Sender            string `json:"sender"`
+	Receiver          string `json:"receiver"`
+	Amount            uint64 `json:"amount"`
+	Fee               uint64 `json:"fee"`
+	CreationFee       uint64 `json:"creation_fee"`
+	TotalCost         uint64 `json:"total_cost,omitempty"`
+	Nonce             uint64 `json:"nonce"`
+	Timestamp         uint64 `json:"timestamp"`
+	RecentBlockHash   string `json:"recent_block_hash"`
+	SigningHash       string `json:"signing_hash"`
+	ChainId           uint64 `json:"chain_id"`
 }
 
 // calculateSigningHash: Ủy quyền về GetSigningHashNative để đảm bảo đồng nhất 100% cho cả V1 và V2 PQC.

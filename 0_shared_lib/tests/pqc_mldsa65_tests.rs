@@ -38,13 +38,13 @@ fn verify_tx_helper(tx: &Transaction) -> Result<(), String> {
 
 #[test]
 fn test_pqc_dormant_hardfork_gate() {
-    // Mạng lưới mặc định đang ở chế độ chờ kích hoạt (Dormant = u64::MAX)
-    assert_eq!(PQC_HARDFORK_HEIGHT, u64::MAX);
+    // Mốc Hardfork Kháng Lượng Tử (ML-DSA-65 V2) ấn định kích hoạt tại khối #95,000
+    assert_eq!(PQC_HARDFORK_HEIGHT, 95_000);
     assert!(!is_pqc_active(0));
     assert!(!is_pqc_active(1));
-    assert!(!is_pqc_active(10_000_000));
-    assert!(!is_pqc_active(u64::MAX - 1));
-    assert!(is_pqc_active(u64::MAX));
+    assert!(!is_pqc_active(94_999));
+    assert!(is_pqc_active(95_000));
+    assert!(is_pqc_active(10_000_000));
 }
 
 #[test]

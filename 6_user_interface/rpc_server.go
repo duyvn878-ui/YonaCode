@@ -3315,8 +3315,10 @@ func (s *RPCServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"current_height": height,
 		"p2p_address":    s.netMgr.GetAddress(),
 		"finalized":      fH,
-		"network":        "YonaCode Go Minimalist (V1.0)",
-		"consensus":      "Vanguard (Roll-to-Finality)",
+		"network":                "YonaCode Go Minimalist (V1.0)",
+		"consensus":              "Vanguard (Roll-to-Finality)",
+		"pqc_hardfork_height":    node_p2p.PqcHardforkHeight,
+		"pqc_active":             node_p2p.IsPqcActive(height + 1),
 		"sync": func() map[string]interface{} {
 			downloading := uint64(0)
 			if s.netMgr.SyncEngine != nil {
@@ -3605,7 +3607,7 @@ func (s *RPCServer) handleSendTx(w http.ResponseWriter, r *http.Request) {
 				"status":              "Error",
 				"error_code":          "PQC_NOT_ACTIVATED",
 				"pqc_hardfork_height": node_p2p.PqcHardforkHeight,
-				"message":             "Giao dịch Kháng Lượng Tử (ML-DSA-65 / Version 2) sẽ được kích hoạt khi sẵn sàng cho việc fork mạng lưới để tích hợp lượng tử. Ví V2 hiện vẫn có thể nhận tiền và lưu trữ an toàn ngay lập tức.",
+				"message":             fmt.Sprintf("Giao dịch Kháng Lượng Tử (ML-DSA-65 / Version 2) sẽ tự động kích hoạt tại khối #%d (còn %d khối). Ví V2 hiện vẫn nhận tiền và lưu trữ an toàn ngay lập tức.", node_p2p.PqcHardforkHeight, func() uint64 { if node_p2p.PqcHardforkHeight >= nextHeight { return node_p2p.PqcHardforkHeight - nextHeight + 1 }; return 0 }()),
 			})
 			return
 		}
@@ -4096,7 +4098,7 @@ func (s *RPCServer) handleSendBatchTx(w http.ResponseWriter, r *http.Request) {
 				"status":              "Error",
 				"error_code":          "PQC_NOT_ACTIVATED",
 				"pqc_hardfork_height": node_p2p.PqcHardforkHeight,
-				"message":             "Lô giao dịch Kháng Lượng Tử (ML-DSA-65 / Version 2) chưa mở; sẽ được kích hoạt khi sẵn sàng cho việc fork mạng lưới để tích hợp lượng tử.",
+				"message":             fmt.Sprintf("Lô giao dịch Kháng Lượng Tử (ML-DSA-65 / Version 2) chưa mở; sẽ tự động kích hoạt tại khối #%d.", node_p2p.PqcHardforkHeight),
 			})
 			return
 		}
@@ -6173,7 +6175,7 @@ func (s *RPCServer) SubmitTransaction(ctx context.Context, tx *pb_block.Transact
 			nextHeight = s.bridge.GetCurrentVersion() + 1
 		}
 		if !node_p2p.IsPqcActive(nextHeight) {
-			return nil, fmt.Errorf("[PQC_NOT_ACTIVATED] Giao dịch Kháng Lượng Tử (ML-DSA-65 / Version 2) sẽ được kích hoạt khi sẵn sàng cho việc fork mạng lưới để tích hợp lượng tử")
+			return nil, fmt.Errorf("[PQC_NOT_ACTIVATED] Giao dịch Kháng Lượng Tử (ML-DSA-65 / Version 2) sẽ tự động kích hoạt tại khối #%d (hiện tại #%d)", node_p2p.PqcHardforkHeight, nextHeight-1)
 		}
 	}
 	if !node_p2p.IsValidFeeForVersion(tx.Fee, tx.Version) {
@@ -8018,7 +8020,7 @@ func (s *RPCServer) handleSendRawTx(w http.ResponseWriter, r *http.Request) {
 				"status":              "Error",
 				"error_code":          "PQC_NOT_ACTIVATED",
 				"pqc_hardfork_height": node_p2p.PqcHardforkHeight,
-				"message":             "Giao dịch Kháng Lượng Tử (ML-DSA-65 / Version 2) sẽ được kích hoạt khi sẵn sàng cho việc fork mạng lưới để tích hợp lượng tử.",
+				"message":             fmt.Sprintf("Giao dịch Kháng Lượng Tử (ML-DSA-65 / Version 2) sẽ tự động kích hoạt tại khối #%d.", node_p2p.PqcHardforkHeight),
 			})
 			return
 		}

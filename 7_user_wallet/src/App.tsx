@@ -4,14 +4,19 @@ import {
   Bell, Trash2, CheckCircle2, AlertCircle, Info, Clock, Sparkles, Globe, Settings
 } from 'lucide-react';
 import { 
-  generateNewMnemonic, isValidMnemonic, deriveKeyPairFromMnemonic, 
-  encryptPrivateKey, decryptPrivateKey, signPreparedHash
+  generateNewMnemonic, isValidMnemonic, deriveKeyPairByType, deriveDualAddresses,
+  encryptPrivateKey, decryptPrivateKey, signPreparedHash, getTransactionSigningHash, bytesToHex,
+  type WalletKeyType, PQC_HARDFORK_HEIGHT, FEE_TIERS_V1, FEE_TIERS_V2
 } from './crypto';
 
 interface PreparedTx {
   success: boolean;
   error?: string;
   version: number;
+  fee_multiplier?: number;
+  pqc_active?: boolean;
+  pqc_hardfork_height?: number;
+  total_cost?: number;
   sender: string;
   receiver: string;
   amount: number;
@@ -26,6 +31,7 @@ interface PreparedTx {
 
 interface TxHistoryItem {
   txid: string;
+  version?: number;
   sender: string;
   receiver: string;
   amount: number;
@@ -35,6 +41,16 @@ interface TxHistoryItem {
   status: number; // 0 = Success, 99 = Pending, 1 = Error/Rejected
   blockHeight?: number;
   confirmations?: number;
+}
+
+interface StoredWalletVault {
+  address: string;
+  keyType: WalletKeyType;
+  pubkeyHex: string;
+  encKey: string;
+  salt: string;
+  iv: string;
+  name: string;
 }
 
 interface ImmutableNotification {
@@ -138,6 +154,20 @@ const I18N = {
     online: 'Trực tuyến',
     offline: 'Ngoại tuyến',
     networkValue: 'PoW 75s / Khối',
+    walletTypeLabel: 'Chuẩn Mật Mã Ví',
+    standardWalletName: 'Ví Tiêu Chuẩn (V1)',
+    standardWalletDesc: 'Ed25519 · Nhẹ ~180B · Phí x1 (250 VNT)',
+    quantumWalletName: 'Ví Kháng Lượng Tử (V2)',
+    quantumWalletDesc: 'NIST FIPS 204 ML-DSA-65 · Phí x3 (750 VNT)',
+    pqcScheduledBanner: 'Kho lưu trữ ML-DSA-65 nhận tiền & thưởng đào ngay lúc này. Chi tiêu V2 tự động mở từ Khối #{hf} (hiện tại #{cur}, còn {rem} khối).',
+    pqcActiveBanner: 'Hardfork Kháng Lượng Tử Khối #{hf} đã kích hoạt — Hỗ trợ ký chi tiêu ML-DSA-65 đầy đủ.',
+    pqcNotActiveError: 'Ví Kháng Lượng Tử V2 sẽ tự động mở chi tiêu từ Khối #{hf} (hiện tại #{cur}). Bạn vẫn nhận tiền & lưu trữ an toàn ngay lúc này.',
+    feePriorityLabel: 'Mức ưu tiên phí',
+    tierStandard: 'Tiêu chuẩn',
+    tierPriority: 'Ưu tiên',
+    tierVip: 'VIP Nhanh',
+    dualPreviewTitle: 'Địa chỉ kép dẫn xuất từ 12 từ khóa:',
+    savedWalletsLabel: 'Ví đã lưu trên thiết bị',
   },
   en: {
     walletTitle: 'YONA WALLET',
@@ -226,6 +256,20 @@ const I18N = {
     online: 'Online',
     offline: 'Offline',
     networkValue: 'PoW 75s / Block',
+    walletTypeLabel: 'Cryptographic Standard',
+    standardWalletName: 'Standard Wallet (V1)',
+    standardWalletDesc: 'Ed25519 · Compact ~180B · 1x Fee (250 VNT)',
+    quantumWalletName: 'Quantum Vault (V2)',
+    quantumWalletDesc: 'NIST FIPS 204 ML-DSA-65 · 3x Fee (750 VNT)',
+    pqcScheduledBanner: 'ML-DSA-65 vault receives GO & mining rewards now. V2 spending unlocks automatically at Block #{hf} (current #{cur}, {rem} blocks left).',
+    pqcActiveBanner: 'Post-Quantum Hardfork at Block #{hf} is ACTIVE — Full ML-DSA-65 spending enabled.',
+    pqcNotActiveError: 'Quantum V2 spending unlocks automatically at Block #{hf} (current #{cur}). Receiving & vault storage remain active now.',
+    feePriorityLabel: 'Fee Priority Tier',
+    tierStandard: 'Standard',
+    tierPriority: 'Priority',
+    tierVip: 'VIP Fast',
+    dualPreviewTitle: 'Dual addresses derived from 12 words:',
+    savedWalletsLabel: 'Saved Wallets on Device',
   },
   zh: {
     walletTitle: 'YONA 钱包',
@@ -314,6 +358,20 @@ const I18N = {
     online: '在线',
     offline: '离线',
     networkValue: 'PoW 75s / 区块',
+    walletTypeLabel: '钱包密码学标准',
+    standardWalletName: '标准钱包 (V1)',
+    standardWalletDesc: 'Ed25519 · 轻量 ~180B · 1倍手续费 (250 VNT)',
+    quantumWalletName: '抗量子金库 (V2)',
+    quantumWalletDesc: 'NIST FIPS 204 ML-DSA-65 · 3倍手续费 (750 VNT)',
+    pqcScheduledBanner: 'ML-DSA-65 抗量子金库现可接收资金与挖矿奖励。V2 支出将在区块 #{hf} 自动激活（当前 #{cur}，剩余 {rem} 区块）。',
+    pqcActiveBanner: '区块 #{hf} 抗量子硬分叉已激活 — 已全面启用 ML-DSA-65 抗量子签名交易。',
+    pqcNotActiveError: '抗量子 V2 支出将在区块 #{hf} 自动激活（当前 #{cur}）。当前仍可正常收款并安全存储。',
+    feePriorityLabel: '手续费优先级',
+    tierStandard: '标准',
+    tierPriority: '优先',
+    tierVip: '极速 VIP',
+    dualPreviewTitle: '从 12 个助记词派生的双地址：',
+    savedWalletsLabel: '本机已保存钱包',
   }
 };
 
@@ -334,18 +392,34 @@ export default function App() {
   const [importMnemonic, setImportMnemonic] = useState('');
   const [passphrase] = useState('');
   const [address, setAddress] = useState('');
-  const [walletName] = useState('Ví Yona Của Tôi');
+  const [walletName, setWalletName] = useState('Ví Yona Của Tôi');
+  const [walletKeyType, setWalletKeyType] = useState<WalletKeyType>('ed25519');
+  const [selectedCreateType, setSelectedCreateType] = useState<WalletKeyType>('ed25519');
+  const [walletPubkeyHex, setWalletPubkeyHex] = useState('');
+  const [dualPreview, setDualPreview] = useState<{ ed25519Address: string; quantumAddress: string } | null>(null);
+  const [savedVaults, setSavedVaults] = useState<StoredWalletVault[]>(() => {
+    try {
+      const raw = localStorage.getItem('yona_wallet_vaults');
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  });
 
   // PIN States
   const [pin, setPin] = useState('');
   const [confirmPin, setConfirmPin] = useState('');
   const [pinError, setPinError] = useState('');
 
-  // Node Connection
+  // Node Connection & PQC Hardfork Telemetry
   const storedNodeUrl = localStorage.getItem('yona_node_url');
   const nodeUrl = (!storedNodeUrl || storedNodeUrl.includes('localhost')) ? 'https://explorer.yonacode.com' : storedNodeUrl;
   const nodeToken = localStorage.getItem('yona_node_token') || '';
   const [isNodeConnected, setIsNodeConnected] = useState(false);
+  const [networkHeight, setNetworkHeight] = useState<number>(0);
+  const [pqcHardforkHeight, setPqcHardforkHeight] = useState<number>(PQC_HARDFORK_HEIGHT);
+  const [pqcActive, setPqcActive] = useState<boolean>(false);
+  const [selectedFeeTier, setSelectedFeeTier] = useState<number>(FEE_TIERS_V1.standard);
 
   // Financial States
   const [spendableBalance, setSpendableBalance] = useState<number>(0);
@@ -417,12 +491,33 @@ export default function App() {
     saveNotifications([]);
   };
 
-  // Load wallet on init
+  // Load wallet on init (tương thích ngược 100% ví V1 Ed25519 cũ)
   useEffect(() => {
     const savedAddr = localStorage.getItem('yona_wallet_addr');
+    const savedType = (localStorage.getItem('yona_wallet_key_type') as WalletKeyType) || 'ed25519';
+    const savedPub = localStorage.getItem('yona_wallet_pubkey') || '';
+    const savedName = localStorage.getItem('yona_wallet_name') || 'Ví Yona Của Tôi';
     const isUnlocked = sessionStorage.getItem('yona_wallet_unlocked') === 'true';
     if (savedAddr) {
       setAddress(savedAddr);
+      setWalletKeyType(savedType);
+      setWalletPubkeyHex(savedPub);
+      setWalletName(savedName);
+      setSelectedFeeTier(savedType === 'mldsa65' ? FEE_TIERS_V2.standard : FEE_TIERS_V1.standard);
+
+      // Đồng bộ ví hiện có vào danh sách vault đa ví nếu chưa tồn tại
+      const encKey = localStorage.getItem('yona_wallet_enc_key') || '';
+      const salt = localStorage.getItem('yona_wallet_salt') || '';
+      const iv = localStorage.getItem('yona_wallet_iv') || '';
+      if (encKey && salt && iv) {
+        setSavedVaults(prev => {
+          if (prev.some(v => v.address.toLowerCase() === savedAddr.toLowerCase())) return prev;
+          const migrated = [{ address: savedAddr, keyType: savedType, pubkeyHex: savedPub, encKey, salt, iv, name: savedName }, ...prev];
+          try { localStorage.setItem('yona_wallet_vaults', JSON.stringify(migrated)); } catch {}
+          return migrated;
+        });
+      }
+
       if (isUnlocked) {
         setScreen('dashboard');
       } else {
@@ -432,6 +527,23 @@ export default function App() {
       setScreen('welcome');
     }
   }, []);
+
+  // Tự động preview địa chỉ kép (Ed25519 V1 & Quantum ML-DSA-65 V2) khi nhập đủ 12 từ khóa hợp lệ
+  useEffect(() => {
+    let active = true;
+    if (screen === 'import' && isValidMnemonic(importMnemonic)) {
+      deriveDualAddresses(importMnemonic, passphrase)
+        .then(res => {
+          if (active) setDualPreview({ ed25519Address: res.ed25519Address, quantumAddress: res.quantumAddress });
+        })
+        .catch(() => {
+          if (active) setDualPreview(null);
+        });
+    } else {
+      setDualPreview(null);
+    }
+    return () => { active = false; };
+  }, [importMnemonic, passphrase, screen]);
 
   const fetchWithAuth = async (path: string, options: RequestInit = {}) => {
     const headers = new Headers(options.headers || {});
@@ -446,6 +558,14 @@ export default function App() {
       const res = await fetchWithAuth('/api/v1/status');
       if (res.ok) {
         setIsNodeConnected(true);
+        const st = await res.json().catch(() => null);
+        if (st) {
+          const curH = Number(st.current_height ?? st.highest_height ?? 0);
+          const hfH = Number(st.pqc_hardfork_height ?? PQC_HARDFORK_HEIGHT);
+          setNetworkHeight(curH);
+          setPqcHardforkHeight(hfH > 0 ? hfH : PQC_HARDFORK_HEIGHT);
+          setPqcActive(typeof st.pqc_active === 'boolean' ? st.pqc_active : (curH + 1 >= (hfH > 0 ? hfH : PQC_HARDFORK_HEIGHT)));
+        }
       } else {
         setIsNodeConnected(false);
       }
@@ -536,6 +656,7 @@ export default function App() {
 
             return {
               txid: txid,
+              version: h.version !== undefined ? Number(h.version) : (h.Version !== undefined ? Number(h.Version) : 1),
               sender: sender,
               receiver: receiver,
               amount: h.amount !== undefined ? h.amount : (h.Amount !== undefined ? h.Amount : 0),
@@ -612,6 +733,7 @@ export default function App() {
     fetchAccountData();
     fetchHistory();
     const interval = setInterval(() => {
+      checkNodeConnection();
       fetchAccountData();
       fetchHistory();
     }, 4000);
@@ -621,6 +743,9 @@ export default function App() {
   const handleCreateNewWallet = () => {
     const newMnemonic = generateNewMnemonic();
     setMnemonic(newMnemonic);
+    setPin('');
+    setConfirmPin('');
+    setPinError('');
     setScreen('create');
   };
 
@@ -633,7 +758,10 @@ export default function App() {
       setPinError('Mnemonic invalid!');
       return;
     }
+    setPinError('');
     setMnemonic(importMnemonic.trim());
+    setPin('');
+    setConfirmPin('');
     setScreen('pin_setup');
   };
 
@@ -648,22 +776,46 @@ export default function App() {
     }
 
     try {
-      const derived = await deriveKeyPairFromMnemonic(mnemonic, passphrase);
+      const derived = await deriveKeyPairByType(mnemonic, selectedCreateType, passphrase);
       const encrypted = await encryptPrivateKey(derived.privateKey, pin);
+      const pubHex = derived.keyType === 'mldsa65' ? ('0x' + bytesToHex(derived.publicKey)) : '';
+      const displayName = derived.keyType === 'mldsa65' ? 'Quantum Vault (ML-DSA-65)' : walletName;
 
       localStorage.setItem('yona_wallet_addr', derived.address);
+      localStorage.setItem('yona_wallet_key_type', derived.keyType);
+      localStorage.setItem('yona_wallet_pubkey', pubHex);
       localStorage.setItem('yona_wallet_enc_key', encrypted.encryptedHex);
       localStorage.setItem('yona_wallet_salt', encrypted.saltHex);
       localStorage.setItem('yona_wallet_iv', encrypted.ivHex);
-      localStorage.setItem('yona_wallet_name', walletName);
+      localStorage.setItem('yona_wallet_name', displayName);
       sessionStorage.setItem('yona_wallet_unlocked', 'true');
 
+      const newVault: StoredWalletVault = {
+        address: derived.address,
+        keyType: derived.keyType,
+        pubkeyHex: pubHex,
+        encKey: encrypted.encryptedHex,
+        salt: encrypted.saltHex,
+        iv: encrypted.ivHex,
+        name: displayName
+      };
+      setSavedVaults(prev => {
+        const filtered = prev.filter(v => v.address.toLowerCase() !== derived.address.toLowerCase());
+        const updated = [newVault, ...filtered];
+        try { localStorage.setItem('yona_wallet_vaults', JSON.stringify(updated)); } catch {}
+        return updated;
+      });
+
       addNotification({
-        title: '🛡️ Wallet Initialized',
+        title: derived.keyType === 'mldsa65' ? '🛡️ Quantum Vault (V2) Initialized' : '🛡️ Wallet Initialized',
         message: `${derived.address.slice(0, 10)}...`,
         type: 'info'
       });
 
+      setWalletKeyType(derived.keyType);
+      setWalletPubkeyHex(pubHex);
+      setWalletName(displayName);
+      setSelectedFeeTier(derived.keyType === 'mldsa65' ? FEE_TIERS_V2.standard : FEE_TIERS_V1.standard);
       setAddress(derived.address);
       setScreen('dashboard');
     } catch (e: any) {
@@ -729,25 +881,58 @@ export default function App() {
     }
   };
 
+  const formatPqcScheduledMsg = () => {
+    const rem = Math.max(0, pqcHardforkHeight - networkHeight);
+    return str.pqcScheduledBanner
+      .replace('{hf}', pqcHardforkHeight.toLocaleString('en-US'))
+      .replace('{cur}', networkHeight.toLocaleString('en-US'))
+      .replace('{rem}', rem.toLocaleString('en-US'));
+  };
+
+  const formatPqcNotActiveMsg = () => {
+    return str.pqcNotActiveError
+      .replace('{hf}', pqcHardforkHeight.toLocaleString('en-US'))
+      .replace('{cur}', networkHeight.toLocaleString('en-US'));
+  };
+
   const handlePrepareAndContinue = async () => {
     if (!sendReceiver.trim()) { setSendError('Please enter receiver address'); return; }
     const amountVal = parseFloat(sendAmount);
     if (isNaN(amountVal) || amountVal <= 0) { setSendError('Invalid amount'); return; }
     if (amountVal > balance) { setSendError('Insufficient balance'); return; }
 
+    const isQuantum = walletKeyType === 'mldsa65';
+    if (isQuantum) {
+      if (!walletPubkeyHex) {
+        setSendError('Thiếu khóa công khai ML-DSA-65. Vui lòng khôi phục lại ví lượng tử bằng 12 từ khóa.');
+        return;
+      }
+      if (isNodeConnected && !pqcActive) {
+        setSendError(formatPqcNotActiveMsg());
+        return;
+      }
+    }
+
     setSendError('');
     setIsPreparingTx(true);
 
     try {
       const amountVnt = Math.round(amountVal * 1e8);
+      const prepareBody: Record<string, any> = {
+        version: isQuantum ? 2 : 1,
+        sender: address,
+        receiver: sendReceiver.trim(),
+        amount: amountVnt,
+        base_fee: selectedFeeTier
+      };
+      if (isQuantum) {
+        prepareBody.sender_pubkey = walletPubkeyHex;
+      }
+
       const res = await fetchWithAuth('/api/v1/prepare_tx', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          sender: address,
-          receiver: sendReceiver.trim(),
-          amount: amountVnt
-        })
+        body: JSON.stringify(prepareBody)
       });
 
       if (!res.ok) {
@@ -797,11 +982,31 @@ export default function App() {
       const iv = localStorage.getItem('yona_wallet_iv');
       if (!encKey || !salt || !iv) throw new Error('Wallet data not found');
 
-      const privKey = await decryptPrivateKey(encKey, salt, iv, sendPin);
-      const signatureHex = signPreparedHash(preparedTx.signing_hash, privKey);
+      const txVer = preparedTx.version === 2 ? 2 : 1;
+      const signingKeyType: WalletKeyType = txVer === 2 ? 'mldsa65' : 'ed25519';
 
-      const signedTxPayload = {
-        version: preparedTx.version,
+      // Lớp 2: Tự đối chiếu mã băm giao dịch cục bộ trước khi giải mã PIN & ký để chống Gateway trả hash giả mạo
+      const localExpectedHash = '0x' + bytesToHex(getTransactionSigningHash({
+        version: txVer,
+        sender: preparedTx.sender,
+        receiver: preparedTx.receiver,
+        amount: preparedTx.amount,
+        fee: preparedTx.fee,
+        nonce: preparedTx.nonce,
+        timestamp: preparedTx.timestamp,
+        recent_block_hash: preparedTx.recent_block_hash,
+        chain_id: preparedTx.chain_id || 25062025,
+        ...(txVer === 2 ? { sender_pubkey: walletPubkeyHex } : {})
+      }));
+      if (localExpectedHash.toLowerCase() !== preparedTx.signing_hash.toLowerCase()) {
+        throw new Error('Cảnh báo bảo mật: Signing Hash từ Gateway không khớp cấu trúc giao dịch cục bộ!');
+      }
+
+      const privKey = await decryptPrivateKey(encKey, salt, iv, sendPin);
+      const signatureHex = signPreparedHash(preparedTx.signing_hash, privKey, signingKeyType);
+
+      const signedTxPayload: Record<string, any> = {
+        version: txVer,
         sender: preparedTx.sender,
         receiver: preparedTx.receiver,
         amount: preparedTx.amount,
@@ -810,8 +1015,11 @@ export default function App() {
         timestamp: preparedTx.timestamp,
         recent_block_hash: preparedTx.recent_block_hash,
         signature: signatureHex,
-        chain_id: preparedTx.chain_id || 0
+        chain_id: preparedTx.chain_id || 25062025
       };
+      if (txVer === 2) {
+        signedTxPayload.sender_pubkey = walletPubkeyHex;
+      }
 
       const res = await fetchWithAuth('/api/v1/send_raw_tx', {
         method: 'POST',
@@ -826,7 +1034,7 @@ export default function App() {
         setSendSuccess(true);
 
         addNotification({
-          title: '🚀 Transaction Dispatched',
+          title: txVer === 2 ? '🛡️ Quantum Tx Dispatched (ML-DSA-65)' : '🚀 Transaction Dispatched',
           message: `${(preparedTx.amount / 1e8).toFixed(4)} GO -> Mempool`,
           type: 'success',
           txid: generatedTxId
@@ -835,6 +1043,7 @@ export default function App() {
         // Lưu ngay vào Cache Local để đảm bảo không bị mất lịch sử kể cả khi bị từ chối
         const newLocalTx: TxHistoryItem = {
           txid: generatedTxId,
+          version: txVer,
           sender: address,
           receiver: preparedTx.receiver,
           amount: preparedTx.amount,
@@ -871,6 +1080,7 @@ export default function App() {
         // Lưu ngay thông tin giao dịch thất bại vào Cache Local để hiển thị trung thực 100%
         const failedLocalTx: TxHistoryItem = {
           txid: failedTxId,
+          version: txVer,
           sender: address,
           receiver: preparedTx.receiver,
           amount: preparedTx.amount,
@@ -905,15 +1115,39 @@ export default function App() {
     setScreen('login');
   };
 
+  const handleSelectVault = (vault: StoredWalletVault) => {
+    localStorage.setItem('yona_wallet_addr', vault.address);
+    localStorage.setItem('yona_wallet_key_type', vault.keyType);
+    localStorage.setItem('yona_wallet_pubkey', vault.pubkeyHex || '');
+    localStorage.setItem('yona_wallet_enc_key', vault.encKey);
+    localStorage.setItem('yona_wallet_salt', vault.salt);
+    localStorage.setItem('yona_wallet_iv', vault.iv);
+    localStorage.setItem('yona_wallet_name', vault.name || 'Ví Yona Của Tôi');
+    sessionStorage.removeItem('yona_wallet_unlocked');
+    setAddress(vault.address);
+    setWalletKeyType(vault.keyType);
+    setWalletPubkeyHex(vault.pubkeyHex || '');
+    setWalletName(vault.name || 'Ví Yona Của Tôi');
+    setSelectedFeeTier(vault.keyType === 'mldsa65' ? FEE_TIERS_V2.standard : FEE_TIERS_V1.standard);
+    setPin('');
+    setPinError('');
+    setScreen('login');
+  };
+
   const handleSwitchWallet = () => {
     localStorage.removeItem('yona_wallet_addr');
+    localStorage.removeItem('yona_wallet_key_type');
+    localStorage.removeItem('yona_wallet_pubkey');
     localStorage.removeItem('yona_wallet_enc_key');
     localStorage.removeItem('yona_wallet_salt');
     localStorage.removeItem('yona_wallet_iv');
     sessionStorage.removeItem('yona_wallet_unlocked');
     setPin('');
     setAddress('');
+    setWalletKeyType('ed25519');
+    setWalletPubkeyHex('');
     setImportMnemonic('');
+    setPinError('');
     setScreen('welcome');
   };
 
@@ -957,12 +1191,48 @@ export default function App() {
       )}
 
       {screen === 'welcome' && (
-        <div className="flex-1 flex flex-col items-center justify-center text-center p-2 pt-6">
-          <div className="w-16 h-16 bg-blue-50 text-blue-600 rounded-3xl flex items-center justify-center mb-6 shadow-sm border border-blue-100">
-            <Shield size={36} />
+        <div className="flex-1 flex flex-col items-center justify-center text-center p-2 pt-4">
+          <div className={`w-14 h-14 rounded-3xl flex items-center justify-center mb-4 shadow-sm border ${
+            selectedCreateType === 'mldsa65'
+              ? 'bg-emerald-50 text-emerald-600 border-emerald-200'
+              : 'bg-blue-50 text-blue-600 border-blue-100'
+          }`}>
+            <Shield size={32} />
           </div>
-          <h1 className="text-2xl font-black italic mb-2 tracking-tight text-slate-900">{str.walletTitle}</h1>
-          <p className="text-slate-500 text-xs mb-8 font-medium">{str.walletSub}</p>
+          <h1 className="text-2xl font-black italic mb-1 tracking-tight text-slate-900">{str.walletTitle}</h1>
+          <p className="text-slate-500 text-xs mb-5 font-medium">{str.walletSub}</p>
+
+          {/* Chọn chuẩn ví trước khi Tạo / Khôi phục */}
+          <div className="w-full text-left mb-4 space-y-2">
+            <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 block px-1">{str.walletTypeLabel}</span>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setSelectedCreateType('ed25519')}
+                className={`p-3 rounded-2xl border text-left transition-all cursor-pointer ${
+                  selectedCreateType === 'ed25519'
+                    ? 'bg-blue-50 border-blue-500 shadow-xs'
+                    : 'bg-slate-50 border-slate-200 hover:bg-slate-100'
+                }`}
+              >
+                <div className="text-xs font-black text-slate-900">{str.standardWalletName}</div>
+                <div className="text-[10px] text-slate-500 font-semibold mt-0.5 leading-snug">{str.standardWalletDesc}</div>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedCreateType('mldsa65')}
+                className={`p-3 rounded-2xl border text-left transition-all cursor-pointer ${
+                  selectedCreateType === 'mldsa65'
+                    ? 'bg-emerald-50 border-emerald-500 shadow-xs'
+                    : 'bg-slate-50 border-slate-200 hover:bg-slate-100'
+                }`}
+              >
+                <div className="text-xs font-black text-emerald-800">{str.quantumWalletName}</div>
+                <div className="text-[10px] text-emerald-700 font-semibold mt-0.5 leading-snug">{str.quantumWalletDesc}</div>
+              </button>
+            </div>
+          </div>
+
           <button 
             onClick={handleCreateNewWallet}
             className="w-full pill-btn pill-btn-primary mb-3 shadow-lg shadow-blue-600/20 active:scale-95"
@@ -970,20 +1240,52 @@ export default function App() {
             {str.createWallet}
           </button>
           <button 
-            onClick={() => setScreen('import')}
+            onClick={() => { setPinError(''); setScreen('import'); }}
             className="w-full pill-btn pill-btn-secondary active:scale-95"
           >
             {str.restoreWallet}
           </button>
+
+          {savedVaults.length > 0 && (
+            <div className="w-full mt-5 pt-4 border-t border-slate-100 text-left space-y-2">
+              <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 block">{str.savedWalletsLabel}</span>
+              <div className="space-y-1.5 max-h-28 overflow-y-auto">
+                {savedVaults.map(v => (
+                  <button
+                    key={v.address}
+                    type="button"
+                    onClick={() => handleSelectVault(v)}
+                    className="w-full flex items-center justify-between px-3 py-2 rounded-2xl bg-slate-50 hover:bg-slate-100 border border-slate-200 text-xs cursor-pointer"
+                  >
+                    <span className="font-mono font-bold text-slate-800 truncate">{v.address.slice(0, 10)}...{v.address.slice(-6)}</span>
+                    <span className={`text-[9px] font-extrabold px-2 py-0.5 rounded-full ${
+                      v.keyType === 'mldsa65' ? 'bg-emerald-100 text-emerald-800' : 'bg-blue-100 text-blue-700'
+                    }`}>
+                      {v.keyType === 'mldsa65' ? 'PQC V2' : 'V1'}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
       {screen === 'create' && (
         <div className="flex-1 flex flex-col justify-between pt-6">
           <div>
-            <h2 className="text-lg font-bold mb-2 text-blue-600 flex items-center gap-2">
-              <Key size={18} /> {str.saveMnemonicTitle}
-            </h2>
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <h2 className="text-lg font-bold text-blue-600 flex items-center gap-2">
+                <Key size={18} /> {str.saveMnemonicTitle}
+              </h2>
+              <span className={`text-[10px] font-extrabold px-2.5 py-1 rounded-full border ${
+                selectedCreateType === 'mldsa65'
+                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                  : 'bg-blue-50 text-blue-700 border-blue-200'
+              }`}>
+                {selectedCreateType === 'mldsa65' ? 'ML-DSA-65 V2' : 'ED25519 V1'}
+              </span>
+            </div>
             <p className="text-xs text-slate-500 mb-4">
               {str.saveMnemonicSub}
             </p>
@@ -1005,11 +1307,36 @@ export default function App() {
       )}
 
       {screen === 'import' && (
-        <div className="flex-1 flex flex-col justify-between pt-6">
+        <div className="flex-1 flex flex-col justify-between pt-5">
           <div>
-            <h2 className="text-lg font-bold mb-2 text-blue-600 flex items-center gap-2">
-              <Key size={18} /> {str.enterMnemonicTitle}
-            </h2>
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <h2 className="text-lg font-bold text-blue-600 flex items-center gap-2">
+                <Key size={18} /> {str.enterMnemonicTitle}
+              </h2>
+              <button onClick={() => setScreen('welcome')} className="text-xs font-bold text-slate-500 hover:text-slate-800 cursor-pointer">{str.back}</button>
+            </div>
+            <div className="grid grid-cols-2 gap-2 mb-3">
+              <button
+                type="button"
+                onClick={() => setSelectedCreateType('ed25519')}
+                className={`p-2.5 rounded-2xl border text-left transition-all cursor-pointer ${
+                  selectedCreateType === 'ed25519' ? 'bg-blue-50 border-blue-500' : 'bg-slate-50 border-slate-200'
+                }`}
+              >
+                <div className="text-[11px] font-black text-slate-900">Ed25519 (V1)</div>
+                <div className="text-[10px] text-slate-500 font-medium">Standard</div>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedCreateType('mldsa65')}
+                className={`p-2.5 rounded-2xl border text-left transition-all cursor-pointer ${
+                  selectedCreateType === 'mldsa65' ? 'bg-emerald-50 border-emerald-500' : 'bg-slate-50 border-slate-200'
+                }`}
+              >
+                <div className="text-[11px] font-black text-emerald-800">ML-DSA-65 (V2)</div>
+                <div className="text-[10px] text-emerald-700 font-medium">Quantum-Safe</div>
+              </button>
+            </div>
             <textarea 
               rows={4}
               value={importMnemonic}
@@ -1017,6 +1344,17 @@ export default function App() {
               placeholder={str.mnemonicPlaceholder}
               className="w-full p-3.5 rounded-2xl bg-slate-50 border border-slate-200 text-slate-900 font-mono text-xs mb-3 focus:outline-none focus:border-blue-600"
             />
+            {dualPreview && (
+              <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200 space-y-1.5 mb-3 text-[10px]">
+                <div className="font-extrabold text-slate-500 uppercase">{str.dualPreviewTitle}</div>
+                <div className={`font-mono p-1.5 rounded-xl border ${selectedCreateType === 'ed25519' ? 'bg-blue-50 border-blue-300 text-blue-900 font-bold' : 'bg-white border-slate-200 text-slate-600'}`}>
+                  V1 Ed25519: {dualPreview.ed25519Address.slice(0, 14)}...{dualPreview.ed25519Address.slice(-8)}
+                </div>
+                <div className={`font-mono p-1.5 rounded-xl border ${selectedCreateType === 'mldsa65' ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-bold' : 'bg-white border-slate-200 text-slate-600'}`}>
+                  V2 ML-DSA-65: {dualPreview.quantumAddress.slice(0, 14)}...{dualPreview.quantumAddress.slice(-8)}
+                </div>
+              </div>
+            )}
             {pinError && <p className="text-red-500 text-xs mb-3 font-medium">{pinError}</p>}
           </div>
           <button 
@@ -1165,9 +1503,15 @@ export default function App() {
 
             {/* Pure White Balance Card (Clean Revolut / Wise Style) */}
             <div className="bg-white p-5 mb-3 text-center rounded-3xl border border-slate-200 shadow-xs">
-              <div className="flex justify-between items-center mb-1">
+              <div className="flex justify-between items-center mb-1 gap-2">
                 <span className="text-[10px] uppercase tracking-widest text-slate-400 font-extrabold">{str.availableBalance}</span>
-                <span className="text-[10px] bg-blue-50 text-blue-600 px-2.5 py-0.5 rounded-full font-mono font-bold border border-blue-100">Mainnet PoW</span>
+                <span className={`text-[10px] px-2.5 py-0.5 rounded-full font-mono font-bold border ${
+                  walletKeyType === 'mldsa65'
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : 'bg-blue-50 text-blue-600 border-blue-100'
+                }`}>
+                  {walletKeyType === 'mldsa65' ? 'QUANTUM · ML-DSA-65 V2' : 'STANDARD · ED25519 V1'}
+                </span>
               </div>
 
               <div className="text-3xl font-black my-2 tracking-tight text-slate-900">
@@ -1180,6 +1524,42 @@ export default function App() {
                   {copied ? <Check size={13} className="text-emerald-600" /> : <Copy size={13} />}
                 </button>
               </div>
+
+              {walletKeyType === 'mldsa65' && (
+                <div className={`mt-2.5 p-2.5 rounded-2xl text-[10px] font-semibold leading-snug text-left border ${
+                  pqcActive
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                    : 'bg-amber-50 text-amber-800 border-amber-200'
+                }`}>
+                  {pqcActive
+                    ? str.pqcActiveBanner.replace('{hf}', pqcHardforkHeight.toLocaleString('en-US'))
+                    : formatPqcScheduledMsg()}
+                </div>
+              )}
+
+              {savedVaults.length > 1 && (
+                <div className="flex flex-wrap justify-center gap-1.5 mt-2.5 pt-2.5 border-t border-slate-100">
+                  {savedVaults.map(v => {
+                    const isActive = v.address.toLowerCase() === address.toLowerCase();
+                    return (
+                      <button
+                        key={v.address}
+                        type="button"
+                        onClick={() => { if (!isActive) handleSelectVault(v); }}
+                        className={`px-2.5 py-1 rounded-full text-[10px] font-mono border transition-colors cursor-pointer ${
+                          isActive
+                            ? v.keyType === 'mldsa65'
+                              ? 'bg-emerald-600 text-white border-emerald-600 font-bold'
+                              : 'bg-blue-600 text-white border-blue-600 font-bold'
+                            : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        {v.address.slice(0, 6)}..{v.address.slice(-4)} ({v.keyType === 'mldsa65' ? 'V2' : 'V1'})
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
 
               <div className="grid grid-cols-2 gap-2 mt-4">
                 <button 
@@ -1264,7 +1644,12 @@ export default function App() {
                             {isOut ? <ArrowUpRight size={16} /> : <ArrowDownLeft size={16} />}
                           </div>
                           <div className="space-y-0.5 min-w-0 flex-1">
-                            <div className="font-mono text-slate-900 font-extrabold text-xs truncate">{tx.txid.slice(0, 8)}...{tx.txid.slice(-4)}</div>
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-mono text-slate-900 font-extrabold text-xs truncate">{tx.txid.slice(0, 8)}...{tx.txid.slice(-4)}</span>
+                              {tx.version === 2 && (
+                                <span className="text-[8px] font-extrabold px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200 shrink-0">ML-DSA-65</span>
+                              )}
+                            </div>
                             <div className="text-[10px] text-slate-400 font-mono font-bold truncate">Nonce: #{tx.nonce} • {formatDate(tx.timestamp)}</div>
                           </div>
                         </div>
@@ -1566,14 +1951,19 @@ export default function App() {
             ) : !isSendConfirmStep ? (
               /* Step 1 Flex Column Layout with Auto-Height Blue Balance Card */
               <div className="space-y-4">
+                {walletKeyType === 'mldsa65' && !pqcActive && (
+                  <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-semibold leading-relaxed">
+                    ⏳ {formatPqcScheduledMsg()}
+                  </div>
+                )}
                 {/* Blue Balance Card with height: auto & 16px padding */}
-                <div className="bg-blue-600 p-4.5 rounded-2xl text-white shadow-md flex flex-col justify-between space-y-3 mb-4 shrink-0" style={{ height: 'auto' }}>
+                <div className={`p-4.5 rounded-2xl text-white shadow-md flex flex-col justify-between space-y-3 mb-4 shrink-0 ${walletKeyType === 'mldsa65' ? 'bg-emerald-700' : 'bg-blue-600'}`} style={{ height: 'auto' }}>
                   <div className="flex justify-between items-center w-full">
                     <span className="text-[11px] font-extrabold text-white uppercase tracking-wider">{str.availableBalance}</span>
                     <button 
                       type="button"
                       onClick={async () => {
-                        let deductVnt = 250;
+                        let deductVnt = selectedFeeTier;
                         const rec = sendReceiver.trim().replace(/^0x/i, '');
                         if (/^[0-9a-fA-F]{64}$/.test(rec)) {
                           try {
@@ -1617,7 +2007,9 @@ export default function App() {
                 <div className="bg-white p-4.5 rounded-3xl border border-slate-200 space-y-2.5 shadow-2xs">
                   <div className="flex justify-between items-center">
                     <label className="text-[11px] font-extrabold text-slate-700 uppercase tracking-wider block">{str.sendAmount}</label>
-                    <span className="text-[10px] font-bold text-slate-400">{str.baseFee}</span>
+                    <span className="text-[10px] font-bold text-slate-400">
+                      {(selectedFeeTier / 1e8).toFixed(8)} GO {walletKeyType === 'mldsa65' ? '(PQC ×3)' : ''}
+                    </span>
                   </div>
                   <input 
                     type="number"
@@ -1641,14 +2033,47 @@ export default function App() {
                   </div>
                 </div>
 
+                {/* Bộ chọn tầng phí V1 (250/500/1000) hoặc V2 PQC x3 (750/1500/3000) */}
                 <div className="bg-white p-4 rounded-3xl border border-slate-200 space-y-2 text-xs">
                   <div className="flex justify-between items-center">
+                    <span className="text-[11px] font-extrabold text-slate-700 uppercase tracking-wider">{str.feePriorityLabel}</span>
+                    {walletKeyType === 'mldsa65' && (
+                      <span className="text-[9px] font-extrabold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800">ML-DSA-65 ×3</span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    {(walletKeyType === 'mldsa65'
+                      ? [
+                          { label: str.tierStandard, vnt: FEE_TIERS_V2.standard },
+                          { label: str.tierPriority, vnt: FEE_TIERS_V2.priority },
+                          { label: str.tierVip, vnt: FEE_TIERS_V2.vip },
+                        ]
+                      : [
+                          { label: str.tierStandard, vnt: FEE_TIERS_V1.standard },
+                          { label: str.tierPriority, vnt: FEE_TIERS_V1.priority },
+                          { label: str.tierVip, vnt: FEE_TIERS_V1.vip },
+                        ]
+                    ).map(tier => (
+                      <button
+                        key={tier.vnt}
+                        type="button"
+                        onClick={() => setSelectedFeeTier(tier.vnt)}
+                        className={`p-2 rounded-2xl border text-center transition-all cursor-pointer ${
+                          selectedFeeTier === tier.vnt
+                            ? walletKeyType === 'mldsa65'
+                              ? 'bg-emerald-50 border-emerald-500 text-emerald-900 font-black'
+                              : 'bg-blue-50 border-blue-500 text-blue-900 font-black'
+                            : 'bg-slate-50 border-slate-200 text-slate-600 font-bold'
+                        }`}
+                      >
+                        <div className="text-[11px]">{tier.label}</div>
+                        <div className="text-[10px] font-mono opacity-80">{tier.vnt} VNT</div>
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex justify-between items-center pt-1">
                     <span className="text-slate-500 font-bold">{str.network}</span>
                     <span className="font-extrabold text-slate-800">Yona Mainnet PoW</span>
-                  </div>
-                  <div className="flex justify-between items-center">
-                    <span className="text-slate-500 font-bold">{str.speed}</span>
-                    <span className="font-extrabold text-emerald-600">{str.speedFast}</span>
                   </div>
                 </div>
 
@@ -1767,7 +2192,13 @@ export default function App() {
                 <ArrowDownLeft size={20} className="text-emerald-600" /> {str.receive} GO
               </h3>
             </div>
-            <span className="text-[10px] font-bold text-emerald-600 bg-emerald-50 px-2.5 py-1 rounded-lg border border-emerald-100">{str.receive}</span>
+            <span className={`text-[10px] font-bold px-2.5 py-1 rounded-lg border ${
+              walletKeyType === 'mldsa65'
+                ? 'text-emerald-700 bg-emerald-50 border-emerald-200'
+                : 'text-emerald-600 bg-emerald-50 border-emerald-100'
+            }`}>
+              {walletKeyType === 'mldsa65' ? 'ML-DSA-65 V2' : 'ED25519 V1'}
+            </span>
           </div>
 
 
@@ -1839,7 +2270,12 @@ export default function App() {
                           {isOut ? <ArrowUpRight size={16} /> : <ArrowDownLeft size={16} />}
                         </div>
                         <div className="space-y-0.5 min-w-0 flex-1">
-                          <div className="font-mono text-slate-900 font-extrabold text-xs truncate">{tx.txid.slice(0, 8)}...{tx.txid.slice(-4)}</div>
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-mono text-slate-900 font-extrabold text-xs truncate">{tx.txid.slice(0, 8)}...{tx.txid.slice(-4)}</span>
+                            {tx.version === 2 && (
+                              <span className="text-[8px] font-extrabold px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200 shrink-0">ML-DSA-65</span>
+                            )}
+                          </div>
                           <div className="text-[10px] text-slate-400 font-mono font-bold truncate">Nonce: #{tx.nonce} • {formatDate(tx.timestamp)}</div>
                         </div>
                       </div>

@@ -822,7 +822,7 @@ func init() {
 	nodeStartCmd.Flags().String("miner-pin", "", "PIN bảo mật ví")
 	nodeStartCmd.Flags().Int("scl-port", 0, "Cổng SCL (Auto-Port nếu = 0)")
 	nodeStartCmd.Flags().String("seeder-token", "", "Token Cloudflare API để kích hoạt chế độ Guardian (Seeder)")
-	nodeStartCmd.Flags().String("seed-domain", "seed.ghostcoi.com", "Tên miền danh sách hạt giống để cập nhật các Node sống")
+	nodeStartCmd.Flags().String("seed-domain", "seed.yonacode.com", "Tên miền danh sách hạt giống để cập nhật các Node sống")
 	nodeStartCmd.Flags().Int("p2p-port", 9000, "Cổng mạng P2P")
 	nodeStartCmd.Flags().Bool("disable-mdns", false, "Vô hiệu hóa khám phá nội bộ mDNS")
 	nodeStartCmd.Flags().Bool("mining", false, "Kích hoạt thợ đào (Mặc định là TẮT)")

@@ -320,10 +320,10 @@ const UnifiedWalletPanel: React.FC<UnifiedWalletPanelProps> = ({
           {address && keyType === 'mldsa65' && (
             <p className="text-[11px] text-accent-green/90 leading-snug">
               {lang === 'vi'
-                ? 'Kho lưu trữ kháng lượng tử NIST FIPS 204 — nhận coin & phần thưởng đào ngay; tính năng chi tiêu (phí x3: 750/1500/3000 VNT) sẽ kích hoạt khi sẵn sàng cho việc fork mạng lưới để tích hợp lượng tử.'
+                ? 'Kho lưu trữ kháng lượng tử NIST FIPS 204 — nhận coin & phần thưởng đào ngay; tính năng chi tiêu (phí x3: 750/1500/3000 VNT) tự động kích hoạt từ Khối #95,000.'
                 : lang === 'zh'
-                ? 'NIST FIPS 204 抗量子金库 — 现可立即接收资金与挖矿奖励；支出交易（3倍费率：750/1500/3000 VNT）将在网络准备好进行抗量子分叉升级时激活。'
-                : 'NIST FIPS 204 Quantum-Safe Vault — receives funds & mining rewards now; spending (3x fee: 750/1500/3000 VNT) will activate when the network is ready to fork for post-quantum integration.'}
+                ? 'NIST FIPS 204 抗量子金库 — 现可立即接收资金与挖矿奖励；支出交易（3倍费率：750/1500/3000 VNT）将在区块 #95,000 自动激活。'
+                : 'NIST FIPS 204 Quantum-Safe Vault — receives funds & mining rewards now; spending (3x fee: 750/1500/3000 VNT) activates automatically at Block #95,000.'}
             </p>
           )}
           <div className="flex items-center justify-between gap-3 bg-bg-primary px-3.5 py-2.5 rounded-lg border border-white/8">

@@ -331,8 +331,8 @@ For automated background execution, self-healing, and automatic startup during V
    WorkingDirectory=/root/btc_node
    ExecStart=/root/btc_node/YonaCode node start --port 8080 --p2p-port 9000 --db-path /root/btc_node/data
    # Cloudflare environment credentials for automatic DDNS synchronization (if in Guardian Mode)
-   Environment="CF_TOKEN=3BnkeMrBaYD5bN0CO3sfsZvlb6um93NpP4yxz41v"
-   Environment="SEED_DOMAIN=seed.ghostcoi.com"
+   Environment="CF_TOKEN=<YOUR_CLOUDFLARE_API_TOKEN>"
+   Environment="SEED_DOMAIN=seed.yonacode.com"
    Restart=always
    RestartSec=5
    LimitNOFILE=65535

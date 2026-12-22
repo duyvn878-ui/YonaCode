@@ -85,8 +85,8 @@ const SendModal: React.FC<SendModalProps> = ({ isOpen, onClose, onSuccess, sende
         networkErr: 'Cannot reach local Node. Check that the node is running.',
         noPeersWarn: 'Sent to local Mempool (0 peers connected — will broadcast once peers connect).',
         pendingLocal: 'Pending in Mempool',
-        pqcDormantBanner: 'Quantum-Safe (ML-DSA-65 / V2) spending is ready in code and will be activated when the network is ready to fork for post-quantum integration. This vault can already receive funds and mining rewards now.',
-        pqcNotActiveErr: 'PQC V2 spending will be activated when the network is ready to fork for post-quantum integration.',
+        pqcDormantBanner: 'Quantum-Safe (ML-DSA-65 / V2) spending activates automatically at Block #95,000. This vault can already receive funds and mining rewards now.',
+        pqcNotActiveErr: 'PQC V2 spending will activate automatically at Block #95,000.',
         securityNote: isQuantum
           ? 'Transaction is signed with NIST FIPS 204 ML-DSA-65 (Post-Quantum) on the local Ledger. Fee tiers are 3× standard (750 / 1500 / 3000 VNT).'
           : 'Transaction is encrypted and signed with Ed25519 on the local Ledger. Always double-check the recipient address.',
@@ -115,8 +115,8 @@ const SendModal: React.FC<SendModalProps> = ({ isOpen, onClose, onSuccess, sende
         networkErr: '无法连接本地节点，请确认节点正在运行。',
         noPeersWarn: '已提交至本地内存池（当前无在线节点，连网后将自动广播）。',
         pendingLocal: '等待打包确认',
-        pqcDormantBanner: '抗量子交易 (ML-DSA-65 / V2) 代码已就绪，将在网络准备好进行抗量子硬分叉升级时正式激活。该金库现在即可正常接收资金与挖矿奖励。',
-        pqcNotActiveErr: '抗量子 V2 支出功能将在网络准备好进行抗量子硬分叉升级时激活。',
+        pqcDormantBanner: '抗量子支出 (ML-DSA-65 / V2) 将在区块 #95,000 自动激活。该金库现在即可正常接收资金与挖矿奖励。',
+        pqcNotActiveErr: '抗量子 V2 支出功能将在区块 #95,000 自动激活。',
         securityNote: isQuantum
           ? '交易将使用 NIST FIPS 204 ML-DSA-65 抗量子签名，费率为标准 3 倍 (750 / 1500 / 3000 VNT)。'
           : '交易将在本地使用 Ed25519 加密签名并提交至账本，请仔细核对接收地址。',
@@ -144,8 +144,8 @@ const SendModal: React.FC<SendModalProps> = ({ isOpen, onClose, onSuccess, sende
       networkErr: 'Không thể kết nối tới Node cục bộ. Hãy kiểm tra Node còn đang chạy.',
       noPeersWarn: 'Đã đẩy vào Mempool cục bộ (hiện chưa có Peer kết nối — sẽ tự phát sóng khi có mạng).',
       pendingLocal: 'Đang chờ xác nhận',
-      pqcDormantBanner: 'Giao dịch Kháng Lượng Tử (ML-DSA-65 / V2) đã sẵn sàng trong mã nguồn và sẽ được kích hoạt khi sẵn sàng cho việc fork mạng lưới để tích hợp lượng tử. Ví V2 hiện vẫn nhận tiền và phần thưởng đào bình thường.',
-      pqcNotActiveErr: 'Giao dịch Kháng Lượng Tử (V2) sẽ được kích hoạt khi sẵn sàng cho việc fork mạng lưới để tích hợp lượng tử.',
+      pqcDormantBanner: 'Giao dịch Kháng Lượng Tử (ML-DSA-65 / V2) sẽ tự động kích hoạt từ Khối #95,000. Ví V2 hiện vẫn nhận tiền và phần thưởng đào bình thường ngay lúc này.',
+      pqcNotActiveErr: 'Giao dịch Kháng Lượng Tử (V2) sẽ tự động kích hoạt từ Khối #95,000.',
       securityNote: isQuantum
         ? 'Giao dịch được ký chuẩn NIST FIPS 204 ML-DSA-65 trên sổ cái cục bộ. Mức phí áp dụng x3 so với giao dịch thường (750 / 1500 / 3000 VNT).'
         : 'Giao dịch được ký xác thực Ed25519 trên sổ cái cục bộ. Vui lòng kiểm tra kỹ địa chỉ nhận trước khi xác nhận.',

@@ -19,6 +19,7 @@ Author / Founder: **Vo Nhat Thien**
 > * ⛏️ **Solo Mining Proxy Guide:** [SOLO_MINING_PROXY_GUIDE_VI.md](https://github.com/duyvn878-ui/YonaCode/blob/main/SOLO_MINING_PROXY_GUIDE_VI.md) (Bản Tiếng Việt) | [SOLO_MINING_PROXY_GUIDE_EN.md](https://github.com/duyvn878-ui/YonaCode/blob/main/SOLO_MINING_PROXY_GUIDE_EN.md) (English)
 > * 🚀 **HiveOS GPU Mining Guide:** [HIVEOS_CONFIG_GUIDE_VI.md](https://github.com/duyvn878-ui/YonaCode/blob/main/HIVEOS_CONFIG_GUIDE_VI.md) (Bản Tiếng Việt) | [HIVEOS_CONFIG_GUIDE_EN.md](https://github.com/duyvn878-ui/YonaCode/blob/main/HIVEOS_CONFIG_GUIDE_EN.md) (English)
 > * 🛠️ **CLI Commands Guide:** [cli_commands_vi.md](https://github.com/duyvn878-ui/YonaCode/blob/main/cli_commands_vi.md) (Bản Tiếng Việt) | [cli_commands_en.md](https://github.com/duyvn878-ui/YonaCode/blob/main/cli_commands_en.md) (English)
+> * 🛡️ **Post-Quantum Upgrade Plan (Block #95,000):** [PQC_HARDFORK_95000_PLAN.md](https://github.com/duyvn878-ui/YonaCode/blob/main/PQC_HARDFORK_95000_PLAN.md)
 > 
 > **1-Line CLI Commands:**
 > * **Ultra-Fast Ledger Bootstrap (Linux/VPS):** `curl -sSL https://raw.githubusercontent.com/duyvn878-ui/YonaCode/main/sync_ledger_fast.sh | bash`
@@ -35,7 +36,7 @@ Author / Founder: **Vo Nhat Thien**
 | [`2_miner_core`](./2_miner_core/README.md) | Rust / Go Bridge | High-Performance Multi-Threaded CPU Miner Engine & Thread Orchestrator |
 | [`5_node_p2p`](./5_node_p2p/README.md) | Go (Libp2p) | GossipSub Mesh, Anti-DDoS BanManager Shield & Fast Ledger Sync Engine |
 | [`6_user_interface`](./6_user_interface/README.md) | Go / Web UI | Tactical Matrix V2.0 Full Node Control Center & Real-Time Telemetry |
-| [`7_user_wallet`](./7_user_wallet/README.md) | React / TypeScript | Non-Custodial Desktop/Mobile Wallet with Offline Ed25519 Signing |
+| [`7_user_wallet`](./7_user_wallet/README.md) | React / TypeScript | Non-Custodial Desktop/Mobile Wallet with Offline Ed25519 (V1) & Post-Quantum ML-DSA-65 (V2) Signing |
 | [`8_miner_gpu`](./8_miner_gpu/README.md) | Modern C++ / CUDA | GPU Miner Solver for NVIDIA CUDA with Async Hash Kernels |
 | [`8_wallet_gateway`](./8_wallet_gateway/README.md) | Go / REST / gRPC | High-Throughput Microservice Bridge & Local Fast Transaction Indexer |
 | [`9_mining_pool`](./9_mining_pool/README.md) | Go / Stratum | Stratum Pool Architecture, VarDiff & Automatic Payout Engine |
@@ -159,15 +160,33 @@ This means the transition to Yona Hash serves only to:
 * **Disable all existing ASIC miners** on the market (hardware manufactured for standard Blake3 or its older variants).
 * **Create a fair "Day 0" starting line** for GPU/CPU miners to mine efficiently during the initial phase of the project's launch.
 
+### 🔐 5. Post-Quantum Cryptography (NIST FIPS 204 ML-DSA-65) & Hardfork #95,000
+While YonaCode's PoW hashing (**BLAKE3** / **YonaHash**) and **Jellyfish Merkle Tree** state roots already retain 128-bit quantum security against Grover's algorithm, classical **Ed25519 (`TX Version 1`)** exposes raw 32-byte public keys as on-chain addresses, which could be broken by Shor's algorithm on future fault-tolerant quantum computers.
+
+To future-proof user assets with zero network disruption, YonaCode implements a **Dual-Track Parallel Post-Quantum Architecture** (`TX Version 1: Ed25519` + `TX Version 2: NIST FIPS 204 ML-DSA-65 / CRYSTALS-Dilithium3`), scheduled to activate V2 spending at **Block `#95,000`** (`PQC_HARDFORK_HEIGHT = 95_000`):
+
+* **Key Cryptographic Features (`V2 Quantum Vault`):**
+  * **32-Byte Address Concealment:** V2 addresses keep the exact 32-byte JMT layout via $\text{Address}_{V2} = \text{BLAKE3\_DeriveKey}(\text{"YonaCode PQC ML-DSA-65 Address v2"}, PK_{1952\text{B}})$, hiding the `1,952`-byte public key off-ledger until the vault spends funds.
+  * **Single-Mnemonic Domain Separation:** One 12-word BIP39 mnemonic deterministically derives completely independent V1 (`SHA256(Seed64)`) and V2 (`BLAKE3_DeriveKey("YonaCode PQC ML-DSA-65 Wallet Seed v2", Seed64)`) keypairs so breaking Ed25519 leaks zero V2 entropy.
+  * **Cross-Compatibility & Anti-Malleability:** Full `V1 <-> V2` transfers and direct Coinbase mining payouts to V2 addresses. V2 transactions carry `sender_pubkey` (`1,952 bytes`) and `ML-DSA-65` signatures (`3,309 bytes`), bound directly into the canonical signing hash (`calculate_signing_hash` / `GetSigningHashNative`).
+  * **Scaled Fee & Fair Mempool Priority:** V2 transactions enforce a $\times 3$ fee multiplier (`750` / `1,500` / `3,000 VNT` vs V1 `250` / `500` / `1,000 VNT`), normalized by `/ 3` during mempool priority sorting so heavy V2 transactions never crowd out V1 traffic.
+  * **Full-Stack Integration:** End-to-end native verification across Rust Core (`0_shared_lib` via `fips204`), Go P2P (`5_node_p2p` via Pure Go `cloudflare/circl`), Full Node CLI/RPC/Web UI (`6_user_interface`), Non-Custodial Wallet (`7_user_wallet` via `@noble/post-quantum` offline signing), and Wallet Gateway (`8_wallet_gateway`).
+* **Block `#95,000` Integration Rollout Plan:**
+  1. **Vault Preparation Window (`Block #0` – `#94,999`):** Creating/restoring **Quantum Vaults (V2)**, transferring assets (`V1 -> V2`), and pointing mining rewards to V2 addresses are **already active today**. Spending *from* V2 is deterministically gated (`PQC_NOT_ACTIVATED`) before `#95,000` to prevent premature forks.
+  2. **Autonomous Dual-Track Activation (`Block >= #95,000`):** Every node deterministically enables `Version == 2` (`ML-DSA-65`) block and mempool validation at height `#95,000`, allowing seamless V2 spending across CLI, Full Node Web UI, and `7_user_wallet`.
+  3. **Mandatory Operator Upgrade:** All Full Nodes, mining pools, and validators must upgrade to the `#95,000` release binaries and verify `./YonaCode util pqc-info` (or `GET /api/v1/status` $\to$ `"pqc_hardfork_height": 95000`) prior to block `#95,000`.
+
+👉 **Full Technical Specification:** See [PQC_HARDFORK_95000_PLAN.md](./PQC_HARDFORK_95000_PLAN.md) and [`7_user_wallet/README.md`](./7_user_wallet/README.md).
+
 ---
 
 ## ⚙️ Tech Stack
 
 The system is engineered based on a **3-Tier Tactical Model**:
-- **Consensus & Mathematics Core (Rust)**: Handles all signature verification (Ed25519-dalek), Hashing (Blake3), State Storage (RocksDB + JMT), and Difficulty Adjustment (LWMA DAA).
-- **P2P Network & Telecommunications (Go)**: Utilizes Libp2p, GossipSub, NAT traversal (UPnP/NAT-PMP/STUN/Hole Punching), and DNS Seeders.
+- **Consensus & Mathematics Core (Rust)**: Handles signature verification (`ed25519-dalek` V1 + **NIST FIPS 204 `ML-DSA-65`** V2 activating at **Block `#95,000`**), Hashing (Blake3 / YonaHash), State Storage (RocksDB + JMT), and Difficulty Adjustment (LWMA DAA).
+- **P2P Network & Telecommunications (Go)**: Utilizes Libp2p, GossipSub, `cloudflare/circl` native PQC verification, NAT traversal (UPnP/NAT-PMP/STUN/Hole Punching), and DNS Seeders (`node.yonacode.com` / `seed.yonacode.com`).
 - **IPC Communication**: Rust and Go communicate at ultra-high speeds via **gRPC / Unix Sockets / Named Pipes** (using Tonic + Protobuf).
-- **Interfaces & APIs**: RESTful APIs and a static Web UI (React) embedded directly into the Go executable.
+- **Interfaces & APIs**: RESTful APIs, embedded React Web UI, and standalone `7_user_wallet` (Electron / Android) supporting `@noble/post-quantum` offline signing.
 
 ---
 
@@ -187,13 +206,20 @@ The system is engineered based on a **3-Tier Tactical Model**:
 
 ```text
 YonaCode/
-├── 0_shared_lib/         # (Rust) SCL (Shared Calculation Library): RocksDB, JMT, PoW, Crypto
-├── 1_proto_defs/         # (Protobuf) Data structure definitions for Go and Rust
-├── 2_miner_core/         # (Go/Rust) Independent gRPC Miner Station & Go-Rust Bridge Logic
-├── 5_node_p2p/           # (Go) P2P Network (Libp2p), Sync Engine, Mempool, NAT, Banning
-├── 6_user_interface/     # (Go) CLI App, HTTP REST API, SSE, Static Web UI
-├── 8_miner_gpu/          # (C++/CUDA) High-performance GPU Miner (Only supports NVIDIA cards)
-└── go.mod / Cargo.toml   # Dependency management
+├── 0_shared_lib/              # (Rust) SCL Core: RocksDB, JMT, PoW, ML-DSA-65 (FIPS 204) & Ed25519
+├── 1_proto_defs/              # (Protobuf) Canonical wire-format & gRPC definitions
+├── 2_miner_core/              # (Go/Rust) Independent gRPC Miner Station & Go-Rust Bridge
+├── 5_node_p2p/                # (Go) P2P Network (Libp2p), Sync Engine, Mempool, native ML-DSA-65, DNS Seeders
+├── 6_user_interface/          # (Go) CLI App, HTTP REST API, SSE, Static Web UI
+├── 7_user_wallet/             # (React/TS) Non-Custodial Dual-Wallet (Ed25519 V1 + ML-DSA-65 V2 Offline Signing)
+├── 8_miner_gpu/               # (C++/CUDA) High-performance GPU Miner (NVIDIA only)
+├── 8_wallet_gateway/          # (Go) High-Throughput Wallet API Gateway & Fast TX Indexer
+├── 9_mining_pool/             # (Go) Stratum Pool Server, VarDiff & Payout Engine
+├── 10_miner_hiveos/           # (Shell/Go) HiveOS GPU Mining Integration
+├── 11_light_mining/           # (Go) Zero-Sync Light Miner Client & Proxy Server
+├── PQC_HARDFORK_95000_PLAN.md # Block #95,000 Post-Quantum Hardfork Specification
+└── go.mod / Cargo.toml        # Dependency management
+```
 
 > [!WARNING]
 > Trình đào GPU Miner (`8_miner_gpu`) **chỉ hỗ trợ card đồ họa NVIDIA** (GTX/RTX series). Không hỗ trợ card đồ họa AMD, Intel hay các dòng card khác.

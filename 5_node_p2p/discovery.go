@@ -319,7 +319,7 @@ func (d *DiscoveryService) runDiscoveryCycle(resolver *madns.Resolver, routingDi
 		}
 	}
 
-	// 2. [V2.2 SATOSHI-HARD-PRIORITY] Phase 1: LUÔN LUÔN hỏi DNS Node đầu tiên (node.ghostcoi.com)
+	// 2. [V2.2 SATOSHI-HARD-PRIORITY] Phase 1: LUÔN LUÔN hỏi DNS Node đầu tiên (node.yonacode.com)
 	nodeDNSAddr, _ := multiaddr.NewMultiaddr("/dnsaddr/" + GUARDIAN_NODE_DOMAIN)
 	if addrs, err := resolver.Resolve(d.Ctx, nodeDNSAddr); err == nil {
 		log.Printf("[DISCOVERY-PRIORITY] 👑 Ưu tiên vấn tin DNS Node: %s -> %d địa chỉ", GUARDIAN_NODE_DOMAIN, len(addrs))
@@ -341,7 +341,7 @@ func (d *DiscoveryService) runDiscoveryCycle(resolver *madns.Resolver, routingDi
 		}
 	}
 
-	// 3. [V2.2 SATOSHI-HARD-PRIORITY] Phase 2: Thử Seed Node của Dự án (seed.ghostcoi.com) nếu thiếu Peer
+	// 3. [V2.2 SATOSHI-HARD-PRIORITY] Phase 2: Thử Seed Node của Dự án (seed.yonacode.com) nếu thiếu Peer
 	currentPeers := d.Host.Network().Peers()
 	if len(currentPeers) < 3 {
 		log.Printf("[DISCOVERY-SEED] 🌱 Hội quân tại Project Seed: %s (Peer hiện tại: %d)", DNS_SEED_DOMAIN, len(currentPeers))

@@ -3310,7 +3310,7 @@ mod pqc_transfer_e2e_tests {
         let body1 = BlockBody {
             transactions: vec![make_coinbase(miner_addr, 1_775_000_001), tx_v1_to_v2],
         };
-        // Gọi thẳng hàm production execute_block_transactions (PQC_HARDFORK_HEIGHT = u64::MAX)
+        // Gọi thẳng hàm production execute_block_transactions (PQC_HARDFORK_HEIGHT = 95_000, nên khối #1 & #2 chưa kích hoạt V2)
         let res1 = execute_block_transactions(
             body1.encode_to_vec(),
             miner_addr.to_vec(),

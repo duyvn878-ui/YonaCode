@@ -331,8 +331,8 @@ Nếu muốn bật trình đào ngay khi chạy node:
    WorkingDirectory=/root/btc_node
    ExecStart=/root/btc_node/YonaCode node start --port 8080 --p2p-port 9000 --db-path /root/btc_node/data
    # Biến môi trường Cloudflare tự động cập nhật/dọn dẹp DNS (nếu dùng chế độ Guardian)
-   Environment="CF_TOKEN=3BnkeMrBaYD5bN0CO3sfsZvlb6um93NpP4yxz41v"
-   Environment="SEED_DOMAIN=seed.ghostcoi.com"
+   Environment="CF_TOKEN=<YOUR_CLOUDFLARE_API_TOKEN>"
+   Environment="SEED_DOMAIN=seed.yonacode.com"
    Restart=always
    RestartSec=5
    LimitNOFILE=65535

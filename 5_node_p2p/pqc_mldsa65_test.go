@@ -15,7 +15,6 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"encoding/hex"
-	"math"
 	"testing"
 	"time"
 
@@ -169,15 +168,15 @@ func TestMLDSA65CrossLanguageConsensusVectorsRustGo(t *testing.T) {
 }
 
 func TestPqcFeeMultiplierPriorityAndDormantGate(t *testing.T) {
-	// 1. Cổng Dormant Hardfork mặc định phải là MaxUint64
-	if PqcHardforkHeight != math.MaxUint64 {
-		t.Fatalf("PqcHardforkHeight phải là MaxUint64, got=%d", PqcHardforkHeight)
+	// 1. Cổng Hardfork Kháng Lượng Tử được ấn định kích hoạt tại khối #95,000
+	if PqcHardforkHeight != 95000 {
+		t.Fatalf("PqcHardforkHeight phải là 95000, got=%d", PqcHardforkHeight)
 	}
-	if IsPqcActive(0) || IsPqcActive(1_000_000) || IsPqcActive(math.MaxUint64-1) {
-		t.Fatalf("IsPqcActive phải trả false cho mọi chiều cao trước MaxUint64")
+	if IsPqcActive(0) || IsPqcActive(86_377) || IsPqcActive(94_999) {
+		t.Fatalf("IsPqcActive phải trả false cho mọi chiều cao trước khối #95,000")
 	}
-	if !IsPqcActive(math.MaxUint64) {
-		t.Fatalf("IsPqcActive phải trả true tại MaxUint64")
+	if !IsPqcActive(95_000) || !IsPqcActive(1_000_000) {
+		t.Fatalf("IsPqcActive phải trả true từ khối #95,000 trở đi")
 	}
 
 	// 2. Xác thực phí V1 (250/500/1000) vs V2 x3 (750/1500/3000)

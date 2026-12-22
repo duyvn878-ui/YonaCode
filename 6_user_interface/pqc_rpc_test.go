@@ -92,12 +92,13 @@ func TestHandleFeeCalculateV2MultiplierX3(t *testing.T) {
 		t.Fatalf("kỳ vọng HTTP 200, got=%d", rr.Code)
 	}
 	var resp struct {
-		Fee           uint64   `json:"fee"`
-		Recommended   uint64   `json:"recommended"`
-		TxVersion     uint64   `json:"tx_version"`
-		FeeMultiplier uint64   `json:"fee_multiplier"`
-		Tiers         []uint64 `json:"tiers"`
-		PqcActive     bool     `json:"pqc_active"`
+		Fee               uint64   `json:"fee"`
+		Recommended       uint64   `json:"recommended"`
+		TxVersion         uint64   `json:"tx_version"`
+		FeeMultiplier     uint64   `json:"fee_multiplier"`
+		Tiers             []uint64 `json:"tiers"`
+		PqcActive         bool     `json:"pqc_active"`
+		PqcHardforkHeight uint64   `json:"pqc_hardfork_height"`
 	}
 	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode fee response lỗi: %v", err)
@@ -108,8 +109,11 @@ func TestHandleFeeCalculateV2MultiplierX3(t *testing.T) {
 	if len(resp.Tiers) != 3 || resp.Tiers[0] != 750 || resp.Tiers[1] != 1500 || resp.Tiers[2] != 3000 {
 		t.Fatalf("bậc phí V2 sai: %+v", resp.Tiers)
 	}
+	if resp.PqcHardforkHeight != 95000 {
+		t.Fatalf("kỳ vọng pqc_hardfork_height=95000, got=%d", resp.PqcHardforkHeight)
+	}
 	if resp.PqcActive {
-		t.Fatalf("kỳ vọng pqc_active=false trong chế độ Dormant Hardfork")
+		t.Fatalf("kỳ vọng pqc_active=false trước khối #95,000")
 	}
 }
 

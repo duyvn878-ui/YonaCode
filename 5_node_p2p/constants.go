@@ -1,10 +1,8 @@
 package node_p2p
 
-import "math"
-
 const (
-	DNS_SEED_DOMAIN      = "seed.ghostcoi.com"
-	GUARDIAN_NODE_DOMAIN = "node.ghostcoi.com"
+	DNS_SEED_DOMAIN      = "seed.yonacode.com"
+	GUARDIAN_NODE_DOMAIN = "node.yonacode.com"
 	DEFAULT_P2P_PORT     = 9000
 	SEED_CRAWL_INTERVAL  = 10 * 60 // 10 minutes in seconds
 	MAX_DNS_SEEDS        = 50
@@ -22,9 +20,9 @@ const (
 
 	// --- THAM SỐ KHÁNG LƯỢNG TỬ (PQC ML-DSA-65 / NIST FIPS 204) ---
 	// Bắt buộc đồng nhất 100% với hằng số tại 0_shared_lib/src/crypto_primitives.rs và fee_logic.rs.
-	// GHI CHÚ VẬN HÀNH: PqcHardforkHeight = MaxUint64 (Chế độ chờ kích hoạt - Dormant Mode).
-	// Mã nguồn đã hoàn tất sẵn sàng và sẽ được kích hoạt khi sẵn sàng cho việc fork mạng lưới để tích hợp lượng tử.
-	PqcHardforkHeight    uint64 = math.MaxUint64
+	// GHI CHÚ VẬN HÀNH: Kích hoạt chính thức Hardfork Kháng Lượng Tử (chi tiêu V2) tại khối #95,000.
+	// Trước khối #95,000, ví V2 vẫn tạo/nhận tiền & nhận thưởng đào bình thường; chi tiêu V2 tự mở từ khối #95,000.
+	PqcHardforkHeight    uint64 = 95000
 	PqcWalletSeedContext        = "YonaCode PQC ML-DSA-65 Wallet Seed v2"
 	PqcAddressContext           = "YonaCode PQC ML-DSA-65 Address v2"
 	MLDSA65SeedSize             = 32

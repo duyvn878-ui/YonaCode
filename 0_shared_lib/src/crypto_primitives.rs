@@ -17,9 +17,9 @@ use fips204::traits::{KeyGen as PqcKeyGen, SerDes as PqcSerDes, Signer as PqcSig
 pub const GENZ_POW_CONTEXT: &str = "BTC GenZ Toi Gian PoW v1.0";
 
 /// Mốc chiều cao kích hoạt Hardfork Kháng Lượng Tử (ML-DSA-65 / TX Version 2).
-/// GHI CHÚ VẬN HÀNH: Hiện để ở chế độ chờ (`u64::MAX`) để bảo đảm an toàn đồng thuận cho mạng đang chạy;
-/// sẽ được kích hoạt khi sẵn sàng cho việc fork mạng lưới để tích hợp mật mã Kháng Lượng Tử.
-pub const PQC_HARDFORK_HEIGHT: u64 = u64::MAX;
+/// GHI CHÚ VẬN HÀNH: Kích hoạt chính thức từ khối #95,000; trước khối #95,000 mọi nút chỉ mở tạo ví & nhận tiền V2
+/// để toàn mạng lưới đồng bộ bản nâng cấp trước khi mở khóa chi tiêu ML-DSA-65.
+pub const PQC_HARDFORK_HEIGHT: u64 = 95_000;
 
 /// Chuỗi ngữ cảnh tách miền (Domain Separation) dẫn xuất Seed 32-byte cho ví ML-DSA-65 từ BIP39 Seed 64-byte.
 /// Tại sao: Tuyệt đối không dùng chung Seed 32-byte với Ed25519 để tránh lộ chéo khóa khi Ed25519 bị lượng tử phá.
